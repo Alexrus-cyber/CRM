@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from launcher import APP_NAME, APP_VERSION, bundle, commands, crm_client, deps, file_extract
+from launcher import APP_NAME, APP_VERSION, bundle, commands, crm_client, deps, desktop_window, file_extract
 from launcher import settings as settings_mod
 from launcher.catalog import PROVIDER_PRESETS, REASONING_MODES, agent_by_id, load_catalog
 from launcher.runner import AgentRun
@@ -462,6 +462,7 @@ class HarnessServer:
         # Не-передаваемые в браузер одноразовые nonces для /approve
         self._approval_nonces: Dict[str, str] = {}
         self._pick_folder_cb: Optional[Callable[[], str]] = None
+        self._save_file_cb: Optional[Callable[[str], Optional[str]]] = None
 
     def _log_server_error(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -472,6 +473,9 @@ class HarnessServer:
 
     def set_folder_picker(self, cb: Optional[Callable[[], str]]) -> None:
         self._pick_folder_cb = cb
+
+    def set_file_saver(self, cb: Optional[Callable[[str], Optional[str]]]) -> None:
+        self._save_file_cb = cb
 
     @property
     def token(self) -> str:
@@ -1100,6 +1104,9 @@ class HarnessServer:
         if path == "/api/app/pick-folder" and method == "POST":
             self._api_pick_folder(handler)
             return
+        if path == "/api/app/save-file" and method == "POST":
+            self._api_app_save_file(handler)
+            return
         if path == "/api/app/clipboard" and method in ("GET", "POST"):
             self._api_app_clipboard(handler)
             return
@@ -1245,6 +1252,8 @@ class HarnessServer:
                 },
                 "agentHealth": self.agent_health(),
                 "operatorRunning": self.is_operator_running(),
+                "hasActiveWebview": desktop_window.has_active_pywebview(),
+                "windowBackend": "pywebview" if desktop_window.has_active_pywebview() else desktop_window.detect_window_backend(),
             },
         )
 
@@ -1371,12 +1380,16 @@ class HarnessServer:
 
     def _pick_folder_dialog(self) -> str:
         chosen = ""
-        has_pywebview = bool(sys.modules.get("webview") and getattr(sys.modules["webview"], "windows", None))
+        has_pywebview = desktop_window.has_active_pywebview() or bool(
+            sys.modules.get("webview") and getattr(sys.modules["webview"], "windows", None)
+        )
         if self._pick_folder_cb is not None:
             try:
                 chosen = self._pick_folder_cb() or ""
             except Exception:
                 chosen = ""
+        elif desktop_window.has_active_pywebview():
+            chosen = desktop_window.pick_folder_dialog() or ""
         elif has_pywebview:
             try:
                 wv = sys.modules["webview"]
@@ -1405,6 +1418,294 @@ class HarnessServer:
             except Exception:
                 chosen = ""
         return str(chosen or "").strip()
+
+    def _save_file_dialog(self, default_name: str) -> Optional[str]:
+        """Открывает диалог сохранения файла.
+
+        Возвращает:
+        - путь (str) если выбран;
+        - "" если пользователь отменил выбор;
+        - None если диалог в текущей среде недоступен (нужен auto-save в Downloads).
+        """
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(default_name or "file.bin").name).strip(" .") or "file.bin"
+        if self._save_file_cb is not None:
+            try:
+                res = self._save_file_cb(safe_name)
+                return None if res is None else str(res).strip()
+            except Exception:
+                return None
+        if desktop_window.has_active_pywebview():
+            res = desktop_window.save_file_dialog(safe_name)
+            if res is not None:
+                return str(res).strip()
+        elif sys.modules.get("webview") and getattr(sys.modules["webview"], "windows", None):
+            try:
+                wv = sys.modules["webview"]
+                win = wv.windows[0]
+                save_mode = getattr(getattr(wv, "FileDialog", None), "SAVE", None) or getattr(wv, "SAVE_DIALOG", 30)
+                dl_dir = Path.home() / "Downloads"
+                init_dir = str(dl_dir if dl_dir.is_dir() else Path.home())
+                picked = win.create_file_dialog(save_mode, directory=init_dir, save_filename=safe_name)
+                if not picked:
+                    return ""
+                if isinstance(picked, (list, tuple)):
+                    return str(picked[0] or "").strip() if picked else ""
+                return str(picked).strip()
+            except Exception:
+                pass
+        if sys.modules.get("tkinter") or os.environ.get("DISPLAY") or sys.platform.startswith("win"):
+            try:
+                import tkinter as tk  # type: ignore
+                from tkinter import filedialog  # type: ignore
+
+                dl_dir = Path.home() / "Downloads"
+                init_dir = str(dl_dir if dl_dir.is_dir() else Path.home())
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    root.attributes("-topmost", True)
+                except Exception:
+                    pass
+                chosen = filedialog.asksaveasfilename(
+                    title="Сохранить файл",
+                    initialdir=init_dir,
+                    initialfile=safe_name,
+                )
+                root.destroy()
+                return str(chosen or "").strip()
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _extract_filename_from_cd(cd: str, fallback: str = "file.bin") -> str:
+        raw_cd = str(cd or "")
+        if not raw_cd:
+            return fallback
+        m_utf = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)", raw_cd)
+        if m_utf:
+            try:
+                decoded = urllib.parse.unquote(m_utf.group(1).strip().strip('"'))
+                if decoded:
+                    return Path(decoded).name or fallback
+            except Exception:
+                pass
+        m_plain = re.search(r'filename\s*=\s*"([^"\r\n]+)"|filename\s*=\s*([^;\r\n]+)', raw_cd)
+        if m_plain:
+            val = (m_plain.group(1) or m_plain.group(2) or "").strip().strip('"')
+            if val:
+                return Path(val).name or fallback
+        return fallback
+
+    def _resolve_sandbox_download(self, raw_rel: str) -> Tuple[bytes, str, str]:
+        dl = str(raw_rel or "").strip().replace("\\", "/")
+        if not dl:
+            raise FileNotFoundError("Не указан путь для скачивания")
+        health = self.agent_health()
+        agent_ok = bool(health.get("available"))
+        sandbox_root = self._sandbox_root()
+        sb_mod = self._load_sandbox_module()
+        headers: Dict[str, str] = {}
+        if self._agent_http_token:
+            headers["Authorization"] = f"Bearer {self._agent_http_token}"
+
+        if agent_ok:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self._agent_port}/sandbox/download?path={urllib.parse.quote(dl)}",
+                headers=headers,
+            )
+            try:
+                with _local_opener().open(req, timeout=30.0) as resp:
+                    ct = resp.headers.get("Content-Type") or "application/octet-stream"
+                    cd = resp.headers.get("Content-Disposition") or ""
+                    fname = self._extract_filename_from_cd(cd, Path(dl).name or "sandbox.zip")
+                    return resp.read(), fname, ct
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (400, 404, 502, 503):
+                    raw_err = exc.read().decode("utf-8", "replace")
+                    raise RuntimeError(raw_err or f"HTTP {exc.code}") from exc
+            except Exception:
+                pass
+
+        if sb_mod is None:
+            raise RuntimeError("Модуль Sandbox не найден")
+
+        candidates = [dl]
+        if dl not in (".", "./") and "/" not in dl and not dl.startswith("downloads/"):
+            candidates.append(f"downloads/{dl}")
+
+        last_exc: Optional[Exception] = None
+        for cand in candidates:
+            try:
+                data_bytes, dl_name = sb_mod.zip_path(sandbox_root, cand)
+                ct = mimetypes.guess_type(dl_name)[0] or ("application/zip" if dl_name.endswith(".zip") else "application/octet-stream")
+                return data_bytes, dl_name, ct
+            except Exception as exc:
+                last_exc = exc
+        raise FileNotFoundError(str(last_exc or f"Файл не найден: {dl}"))
+
+    def _resolve_download_target(self, body: Mapping[str, Any]) -> Tuple[bytes, str, str]:
+        name_hint = str(body.get("name") or "").strip()
+        b64_raw = str(body.get("dataBase64") or "").strip()
+        if "," in b64_raw and b64_raw.startswith("data:"):
+            b64_raw = b64_raw.split(",", 1)[1]
+        sandbox_path = str(body.get("sandboxPath") or "").strip()
+        raw_url = str(body.get("url") or "").strip()
+
+        def _decode_b64_fallback() -> Optional[Tuple[bytes, str, str]]:
+            if not b64_raw:
+                return None
+            raw_bytes = base64.b64decode(b64_raw)
+            fname = Path(name_hint or sandbox_path or "file.bin").name or "file.bin"
+            ct = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            return raw_bytes, fname, ct
+
+        if sandbox_path or raw_url:
+            crm_url, crm_token = self._crm_auth()
+            if not crm_url or not crm_token:
+                fb = _decode_b64_fallback()
+                if fb is not None:
+                    return fb
+                raise PermissionError("Сначала войдите в учётку CRM")
+
+        if sandbox_path:
+            try:
+                return self._resolve_sandbox_download(sandbox_path)
+            except Exception:
+                fb = _decode_b64_fallback()
+                if fb is not None:
+                    return fb
+                raise
+
+        if raw_url:
+            parsed = urllib.parse.urlparse(raw_url)
+            if parsed.scheme and parsed.netloc:
+                if parsed.hostname not in ("127.0.0.1", "localhost") or (parsed.port and int(parsed.port) != int(self.port)):
+                    raise ValueError("Разрешено скачивать только локальные и CRM-маршруты")
+            rel_path = parsed.path or ""
+            if not rel_path.startswith("/api/"):
+                raise ValueError("Недопустимый URL для скачивания")
+
+            qs = urllib.parse.parse_qs(parsed.query)
+            if rel_path == "/api/ai/agent/sandbox" and "download" in qs:
+                try:
+                    return self._resolve_sandbox_download(qs["download"][0])
+                except Exception:
+                    fb = _decode_b64_fallback()
+                    if fb is not None:
+                        return fb
+                    raise
+
+            # Отфильтруем служебный токен приложения ?ht= перед проксированием в CRM
+            clean_pairs = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k != "ht"]
+            clean_rel = f"{rel_path}?{urllib.parse.urlencode(clean_pairs)}" if clean_pairs else rel_path
+
+            m_tid = re.fullmatch(r"/api/agent/transcripts/(\d+)", rel_path)
+            crm_url, crm_token = self._crm_auth()
+            try:
+                with crm_client.open_crm_stream("GET", crm_url, clean_rel, bearer_token=crm_token, timeout=45.0) as resp:
+                    ct = resp.headers.get("Content-Type") or "application/octet-stream"
+                    cd = resp.headers.get("Content-Disposition") or ""
+                    fallback_name = name_hint or (f"transcript-{m_tid.group(1)}.md" if m_tid else (Path(rel_path).name or "file.bin"))
+                    fname = self._extract_filename_from_cd(cd, fallback_name)
+                    return resp.read(), fname, ct
+            except urllib.error.HTTPError as exc:
+                if m_tid and exc.code in (404, 405, 502, 503):
+                    tid = int(m_tid.group(1))
+                    store = self._load_local_transcripts_store()
+                    for t in store.get("transcripts") or []:
+                        if int(t.get("id") or 0) == tid:
+                            fname = str(t.get("fileName") or f"transcript-{tid}.md")
+                            return str(t.get("content") or "").encode("utf-8"), fname, "text/markdown; charset=utf-8"
+                fb = _decode_b64_fallback()
+                if fb is not None:
+                    return fb
+                raw_err = exc.read().decode("utf-8", "replace")
+                try:
+                    err_j = json.loads(raw_err)
+                    if isinstance(err_j, dict) and err_j.get("error"):
+                        raise RuntimeError(str(err_j["error"])) from exc
+                except json.JSONDecodeError:
+                    pass
+                raise RuntimeError(raw_err or f"Ошибка скачивания (HTTP {exc.code})") from exc
+            except Exception as exc:
+                if m_tid:
+                    tid = int(m_tid.group(1))
+                    store = self._load_local_transcripts_store()
+                    for t in store.get("transcripts") or []:
+                        if int(t.get("id") or 0) == tid:
+                            fname = str(t.get("fileName") or f"transcript-{tid}.md")
+                            return str(t.get("content") or "").encode("utf-8"), fname, "text/markdown; charset=utf-8"
+                fb = _decode_b64_fallback()
+                if fb is not None:
+                    return fb
+                raise RuntimeError(f"Не удалось скачать файл: {exc}") from exc
+
+        fb = _decode_b64_fallback()
+        if fb is not None:
+            return fb
+        raise ValueError("Не указан источник файла (url, sandboxPath или dataBase64)")
+
+    def _api_app_save_file(self, handler: BaseHTTPRequestHandler) -> None:
+        body = self._read_json(handler)
+        try:
+            data_bytes, filename, _mime = self._resolve_download_target(body)
+        except PermissionError as exc:
+            handler._send_json(401, {"error": str(exc)})  # type: ignore[attr-defined]
+            return
+        except FileNotFoundError as exc:
+            handler._send_json(404, {"error": str(exc)})  # type: ignore[attr-defined]
+            return
+        except ValueError as exc:
+            handler._send_json(400, {"error": str(exc)})  # type: ignore[attr-defined]
+            return
+        except Exception as exc:
+            handler._send_json(500, {"error": str(exc)})  # type: ignore[attr-defined]
+            return
+
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename).name).strip(" .") or "file.bin"
+        chosen = self._save_file_dialog(safe_name)
+        if chosen == "":
+            handler._send_json(200, {"ok": False, "cancelled": True})  # type: ignore[attr-defined]
+            return
+
+        saved_to_downloads = False
+        if chosen is None:
+            dl_dir = Path.home() / "Downloads"
+            if not dl_dir.exists():
+                try:
+                    dl_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    dl_dir = self._sandbox_root() / "downloads"
+                    dl_dir.mkdir(parents=True, exist_ok=True)
+            stem = Path(safe_name).stem or "file"
+            suffix = Path(safe_name).suffix
+            dest = dl_dir / safe_name
+            counter = 1
+            while dest.exists() and counter < 1000:
+                dest = dl_dir / f"{stem} ({counter}){suffix}"
+                counter += 1
+            saved_to_downloads = True
+        else:
+            dest = Path(chosen)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            dest.write_bytes(data_bytes)
+        except OSError as exc:
+            handler._send_json(500, {"error": f"Не удалось записать файл: {exc}"})  # type: ignore[attr-defined]
+            return
+
+        handler._send_json(  # type: ignore[attr-defined]
+            200,
+            {
+                "ok": True,
+                "path": str(dest),
+                "name": dest.name,
+                "size": len(data_bytes),
+                "savedToDownloads": saved_to_downloads,
+            },
+        )
 
     def _api_pick_folder(self, handler: BaseHTTPRequestHandler) -> None:
         self._read_json(handler)
@@ -3855,34 +4156,19 @@ class HarnessServer:
             qs = urllib.parse.parse_qs(query)
             if "download" in qs:
                 dl = qs["download"][0]
-                if agent_ok:
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{self._agent_port}/sandbox/download?path={urllib.parse.quote(dl)}",
-                        headers=headers,
-                    )
-                    try:
-                        with _local_opener().open(req, timeout=30.0) as resp:
-                            ct = resp.headers.get("Content-Type") or "application/octet-stream"
-                            extra = {}
-                            if resp.headers.get("Content-Disposition"):
-                                extra["Content-Disposition"] = resp.headers["Content-Disposition"]
-                            handler._send_bytes(200, ct, resp.read(), extra)  # type: ignore[attr-defined]
-                            return
-                    except urllib.error.HTTPError as exc:
-                        if exc.code not in (404, 502, 503):
-                            handler._send_bytes(int(exc.code), "application/json; charset=utf-8", exc.read())  # type: ignore[attr-defined]
-                            return
-                    except Exception:
-                        pass
-                if sb_mod is None:
-                    handler._send_json(503, {"error": "Модуль Sandbox не найден"})  # type: ignore[attr-defined]
-                    return
                 try:
-                    data_bytes, dl_name = sb_mod.zip_path(sandbox_root, dl)
-                    ct = mimetypes.guess_type(dl_name)[0] or ("application/zip" if dl_name.endswith(".zip") else "application/octet-stream")
-                    ascii_name = re.sub(r"[^\x20-\x7e]", "_", dl_name)
+                    data_bytes, dl_name, ct = self._resolve_sandbox_download(dl)
+                    ascii_name = re.sub(r'[\\";\r\n]', "_", re.sub(r"[^\x20-\x7e]", "_", dl_name)) or "file.bin"
                     disp = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{urllib.parse.quote(dl_name)}'
                     handler._send_bytes(200, ct, data_bytes, {"Content-Disposition": disp})  # type: ignore[attr-defined]
+                except FileNotFoundError as exc:
+                    handler._send_json(404, {"error": str(exc)})  # type: ignore[attr-defined]
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    if "не найден" in msg.lower():
+                        handler._send_json(503, {"error": msg})  # type: ignore[attr-defined]
+                    else:
+                        handler._send_json(400, {"error": msg})  # type: ignore[attr-defined]
                 except Exception as exc:
                     handler._send_json(404, {"error": str(exc)})  # type: ignore[attr-defined]
                 return

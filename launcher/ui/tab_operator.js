@@ -432,7 +432,7 @@ export function mountOperatorTab(root, ctx) {
               <span class="muted" style="font-size:10.5px;">${esc(formatDateTime(e.createdAt))}</span>
             </div>
             ${e.text ? `<div class="mt-1" style="white-space:pre-wrap;">${esc(e.text)}</div>` : ""}
-            ${e.fileName ? `<div class="mt-1"><a class="btn btn-xs" href="${esc(withHtQuery(`/api/agent/file/${e.id}`))}">⬇ ${esc(e.fileName)}</a></div>` : ""}
+            ${e.fileName ? `<div class="mt-1"><a class="btn btn-xs" href="${esc(withHtQuery(`/api/agent/file/${e.id}`))}" data-app-download data-dl-name="${esc(e.fileName)}">⬇ ${esc(e.fileName)}</a></div>` : ""}
           </div>
         `).join("")}
       </div>

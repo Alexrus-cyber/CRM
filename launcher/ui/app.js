@@ -123,38 +123,152 @@ export function formatBytes(bytes) {
   return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
-export function triggerFileDownload(file) {
-  if (!file) return;
-  const name = String(file.name || (file.path ? String(file.path).split("/").pop() : "") || "file.bin");
-  if (file.sandboxPath || file.path) {
-    const rel = String(file.sandboxPath || file.path);
-    const url = withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(rel)}`);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+function isDesktopWebview() {
+  return Boolean(
+    window.pywebview
+      || appState.boot?.hasActiveWebview
+      || appState.boot?.windowBackend === "pywebview",
+  );
+}
+
+function extractFilenameFromDisposition(cd, fallback = "file.bin") {
+  const raw = String(cd || "");
+  if (!raw) return fallback;
+  const utfMatch = raw.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/);
+  if (utfMatch) {
+    try {
+      const dec = decodeURIComponent(utfMatch[1].trim().replace(/^"|"$/g, ""));
+      if (dec) return dec.split("/").pop() || fallback;
+    } catch {}
+  }
+  const plainMatch = raw.match(/filename\s*=\s*"([^"\r\n]+)"|filename\s*=\s*([^;\r\n]+)/);
+  if (plainMatch) {
+    const val = (plainMatch[1] || plainMatch[2] || "").trim().replace(/^"|"$/g, "");
+    if (val) return val.split("/").pop() || fallback;
+  }
+  return fallback;
+}
+
+function base64ToBlob(data, mime = "application/octet-stream") {
+  const clean = String(data || "").includes(",") && String(data || "").startsWith("data:")
+    ? String(data).split(",", 2)[1]
+    : String(data || "");
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || "application/octet-stream" });
+}
+
+function triggerBrowserBlobDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name || "file.bin";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function saveViaNativeDialog({ url = "", sandboxPath = "", name = "file.bin", data = "" }) {
+  const res = await apiJson("/api/app/save-file", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(url ? { url } : {}),
+      ...(sandboxPath ? { sandboxPath } : {}),
+      ...(name ? { name } : {}),
+      ...(data ? { dataBase64: data } : {}),
+    }),
+  });
+  if (res?.cancelled) return false;
+  if (res?.ok) {
+    showToast(`✓ Сохранено: ${res.path || res.name}`, "ok");
+    return true;
+  }
+  throw new Error(res?.error || "Не удалось сохранить файл");
+}
+
+export async function downloadFile({ url = "", sandboxPath = "", name = "", data = "", mime = "" } = {}) {
+  const fallbackName = String(
+    name
+      || (sandboxPath ? String(sandboxPath).replace(/\\/g, "/").split("/").pop() : "")
+      || "file.bin",
+  );
+  const targetUrl = url
+    ? String(url)
+    : (sandboxPath ? withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(String(sandboxPath))}`) : "");
+
+  if (isDesktopWebview()) {
+    try {
+      await saveViaNativeDialog({ url: targetUrl, sandboxPath: String(sandboxPath || ""), name: fallbackName, data: String(data || "") });
+    } catch (err) {
+      showToast(err?.message || "Не удалось сохранить файл", "error");
+    }
     return;
   }
-  if (file.data) {
+
+  if (targetUrl) {
     try {
-      const bin = atob(String(file.data));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: file.mime || "application/octet-stream" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      const resp = await apiFetch(targetUrl);
+      if (!resp.ok) {
+        let errMsg = `Ошибка скачивания (HTTP ${resp.status})`;
+        try {
+          const text = await resp.text();
+          const parsed = text ? JSON.parse(text) : null;
+          if (parsed?.error) errMsg = String(parsed.error);
+          else if (text && text.length < 220) errMsg = text;
+        } catch {}
+        if (data) {
+          triggerBrowserBlobDownload(base64ToBlob(data, mime), fallbackName);
+          return;
+        }
+        showToast(errMsg, "error");
+        return;
+      }
+      const blob = await resp.blob();
+      const finalName = extractFilenameFromDisposition(resp.headers.get("Content-Disposition"), fallbackName);
+      triggerBrowserBlobDownload(blob, finalName);
+      return;
     } catch {
-      showToast("Не удалось подготовить файл для скачивания", "error");
+      if (data) {
+        try {
+          triggerBrowserBlobDownload(base64ToBlob(data, mime), fallbackName);
+          return;
+        } catch {}
+      }
+      try {
+        await saveViaNativeDialog({ url: targetUrl, sandboxPath: String(sandboxPath || ""), name: fallbackName, data: String(data || "") });
+      } catch (err) {
+        showToast(err?.message || "Не удалось скачать файл", "error");
+      }
+      return;
     }
   }
+
+  if (data) {
+    try {
+      triggerBrowserBlobDownload(base64ToBlob(data, mime), fallbackName);
+    } catch {
+      try {
+        await saveViaNativeDialog({ name: fallbackName, data: String(data) });
+      } catch {
+        showToast("Не удалось подготовить файл для скачивания", "error");
+      }
+    }
+  }
+}
+
+export async function triggerFileDownload(file) {
+  if (!file) return;
+  const rel = String(file.sandboxPath || file.path || "");
+  const name = String(file.name || (rel ? rel.replace(/\\/g, "/").split("/").pop() : "") || "file.bin");
+  await downloadFile({
+    sandboxPath: rel,
+    name,
+    data: file.data ? String(file.data) : "",
+    mime: file.mime ? String(file.mime) : "",
+  });
 }
 
 export function confirmDialog({
@@ -787,6 +901,22 @@ function initGlobalContextMenu() {
   });
 }
 initGlobalContextMenu();
+
+function initGlobalDownloadDelegate() {
+  if (window.__crmDownloadDelegateBound) return;
+  window.__crmDownloadDelegateBound = true;
+  document.addEventListener("click", (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const link = ev.target?.closest?.("a[data-app-download]");
+    if (!link) return;
+    const href = link.getAttribute("href") || "";
+    if (!href || href === "#") return;
+    ev.preventDefault();
+    const dlName = link.getAttribute("data-dl-name") || link.getAttribute("download") || "";
+    downloadFile({ url: href, name: dlName });
+  });
+}
+initGlobalDownloadDelegate();
 
 function applyTheme(theme) {
   const dark = theme !== "light";

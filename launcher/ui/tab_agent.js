@@ -337,7 +337,7 @@ export function mountAgentTab(root, ctx) {
                 <div id="ag-sb-root-path" class="muted mono" style="font-size:10.5px;"></div>
               </div>
               <div class="row">
-                <a id="ag-sb-dl-all" class="btn btn-xs" href="#">⬇ Всё (ZIP)</a>
+                <a id="ag-sb-dl-all" class="btn btn-xs" href="#" data-app-download data-dl-name="sandbox.zip">⬇ Всё (ZIP)</a>
                 <button type="button" id="ag-sb-refresh" class="btn btn-xs">↻ Обновить</button>
               </div>
             </div>
@@ -576,7 +576,7 @@ export function mountAgentTab(root, ctx) {
           : "";
         const subFiles = (s.files || []).length
           ? `<div class="file-dl-list">${s.files.map((sf, sfIdx) => {
-              const canDl = Boolean(sf.data || resolveSandboxPathForFile(sf));
+              const canDl = Boolean(sf.data || resolveSandboxPathForFile(sf) || sf.name);
               return `<button type="button" class="file-dl-btn" data-dl-subfile="${msgIdx}:${subIdx}:${sfIdx}" ${canDl ? "" : "disabled"}>⬇ ${esc(sf.name || sf.path)} ${sf.size ? `<span class="muted">(${esc(formatBytes(sf.size))})</span>` : ""}</button>`;
             }).join("")}</div>`
           : "";
@@ -632,8 +632,8 @@ export function mountAgentTab(root, ctx) {
       const filesHtml = (m.files || []).length
         ? `<div class="file-dl-list">${m.files.map((f, fIdx) => {
             const resolvedPath = resolveSandboxPathForFile(f);
-            const canDl = Boolean(f.data || resolvedPath);
-            return `<button type="button" class="file-dl-btn" data-dl-msgfile="${msgIdx}:${fIdx}" title="${canDl ? "Скачать файл" : "Файл не найден на диске"}">⬇ ${esc(f.name || f.path)} ${f.size ? `<span class="muted">(${esc(formatBytes(f.size))})</span>` : ""}</button>`;
+            const canDl = Boolean(f.data || resolvedPath || f.name);
+            return `<button type="button" class="file-dl-btn" data-dl-msgfile="${msgIdx}:${fIdx}" title="${canDl ? "Скачать файл" : "Файл не найден"}" ${canDl ? "" : "disabled"}>⬇ ${esc(f.name || f.path)} ${f.size ? `<span class="muted">(${esc(formatBytes(f.size))})</span>` : ""}</button>`;
           }).join("")}</div>`
         : "";
       return `
@@ -664,7 +664,7 @@ export function mountAgentTab(root, ctx) {
         const [mIdx, fIdx] = btn.getAttribute("data-dl-msgfile").split(":").map(Number);
         const f = st.messages[mIdx]?.files?.[fIdx];
         if (!f) return;
-        const resolved = resolveSandboxPathForFile(f);
+        const resolved = resolveSandboxPathForFile(f) || String(f.name || "").trim();
         if (!f.data && !resolved) {
           showToast("Файл отсутствует на диске Sandbox (возможно, был удалён)", "error");
           return;
@@ -677,7 +677,7 @@ export function mountAgentTab(root, ctx) {
         const [mIdx, sIdx, fIdx] = btn.getAttribute("data-dl-subfile").split(":").map(Number);
         const f = st.messages[mIdx]?.subagents?.[sIdx]?.files?.[fIdx];
         if (!f) return;
-        const resolved = resolveSandboxPathForFile(f);
+        const resolved = resolveSandboxPathForFile(f) || String(f.name || "").trim();
         if (!f.data && !resolved) {
           showToast("Файл отсутствует на диске Sandbox", "error");
           return;
@@ -2041,7 +2041,7 @@ export function mountAgentTab(root, ctx) {
                 </div>
                 <div class="row">
                   ${p.hasIndex ? `<a class="btn btn-xs btn-primary" href="${esc(pUrl)}" target="_blank">🌐 Превью</a>` : ""}
-                  <a class="btn btn-xs" href="${esc(dUrl)}">⬇ ZIP</a>
+                  <a class="btn btn-xs" href="${esc(dUrl)}" data-app-download data-dl-name="${esc(`${p.name}.zip`)}">⬇ ZIP</a>
                   <button type="button" class="btn btn-xs" data-sb-export="${esc(p.name)}">📤 На ПК</button>
                   <button type="button" class="btn btn-xs btn-danger" data-sb-del="${esc(p.name)}" title="Удалить проект">✕</button>
                 </div>
@@ -2066,7 +2066,7 @@ export function mountAgentTab(root, ctx) {
                   <div class="muted" style="font-size:10px;">${esc(formatBytes(f.size || 0))}</div>
                 </div>
                 <div class="row">
-                  <a class="btn btn-xs btn-primary" href="${esc(withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(f.path || f.name)}`))}">⬇ Скачать</a>
+                  <a class="btn btn-xs btn-primary" href="${esc(withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(f.path || f.name)}`))}" data-app-download data-dl-name="${esc(f.name || String(f.path || "").split("/").pop() || "file")}">⬇ Скачать</a>
                   <button type="button" class="btn btn-xs" data-sb-export="${esc(f.path || f.name)}" title="Сохранить на ПК">📤</button>
                   <button type="button" class="btn btn-xs btn-danger" data-sb-del="${esc(f.path || f.name)}" title="Удалить файл">✕</button>
                 </div>
@@ -2082,7 +2082,7 @@ export function mountAgentTab(root, ctx) {
                 <div class="card-sm row-between" style="padding:4px 8px;">
                   <span class="mono" style="font-size:10.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(f.path)} <span class="muted">(${esc(formatBytes(f.size || 0))})</span></span>
                   <div class="row">
-                    <a class="btn btn-xs btn-ghost" href="${esc(withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(f.path)}`))}">⬇</a>
+                    <a class="btn btn-xs btn-ghost" href="${esc(withHtQuery(`/api/ai/agent/sandbox?download=${encodeURIComponent(f.path)}`))}" data-app-download data-dl-name="${esc(String(f.path || "").split("/").pop() || "file")}">⬇</a>
                     <button type="button" class="btn btn-xs btn-ghost text-red" data-sb-del="${esc(f.path)}">✕</button>
                   </div>
                 </div>
@@ -2176,7 +2176,7 @@ export function mountAgentTab(root, ctx) {
                 <div class="muted" style="font-size:10.5px;">${esc(formatDateTime(t.createdAt))}</div>
               </div>
               <div class="row">
-                <a class="btn btn-xs" href="${esc(withHtQuery(`/api/agent/transcripts/${t.id}`))}">⬇ .md</a>
+                <a class="btn btn-xs" href="${esc(withHtQuery(`/api/agent/transcripts/${t.id}`))}" data-app-download data-dl-name="${esc(t.fileName || `transcript-${t.id}.md`)}">⬇ .md</a>
                 <button type="button" class="btn btn-xs btn-danger" data-tr-del="${t.id}" title="Удалить стенограмму">✕</button>
               </div>
             </div>

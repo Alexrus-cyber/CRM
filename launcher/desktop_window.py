@@ -14,12 +14,77 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from launcher import APP_NAME, settings as settings_mod
+
+_WEBVIEW_LOCK = threading.Lock()
+_ACTIVE_WEBVIEW_WINDOW: Any = None
+_ACTIVE_WEBVIEW_MOD: Any = None
+
+
+def has_active_pywebview() -> bool:
+    with _WEBVIEW_LOCK:
+        return _ACTIVE_WEBVIEW_WINDOW is not None and _ACTIVE_WEBVIEW_MOD is not None
+
+
+def _normalize_dialog_result(res: Any) -> str:
+    if not res:
+        return ""
+    if isinstance(res, (list, tuple)):
+        return str(res[0] or "").strip() if res else ""
+    return str(res).strip()
+
+
+def save_file_dialog(default_name: str, initial_dir: str = "") -> Optional[str]:
+    """Открывает нативный диалог «Сохранить как…» в окне pywebview.
+
+    Возвращает:
+    - выбранный путь (непустая строка);
+    - "" если пользователь отменил выбор;
+    - None если активного окна pywebview нет или диалог не поддерживается.
+    """
+    with _WEBVIEW_LOCK:
+        win = _ACTIVE_WEBVIEW_WINDOW
+        wv = _ACTIVE_WEBVIEW_MOD
+    if win is None or wv is None:
+        return None
+    file_dialog_cls = getattr(wv, "FileDialog", None)
+    save_mode = getattr(file_dialog_cls, "SAVE", None) if file_dialog_cls is not None else None
+    if save_mode is None:
+        save_mode = getattr(wv, "SAVE_DIALOG", 30)
+    target_dir = initial_dir.strip() if initial_dir else ""
+    if not target_dir:
+        dl_dir = Path.home() / "Downloads"
+        target_dir = str(dl_dir if dl_dir.is_dir() else Path.home())
+    try:
+        res = win.create_file_dialog(save_mode, directory=target_dir, save_filename=str(default_name or "file.bin"))
+        return _normalize_dialog_result(res)
+    except Exception:
+        return None
+
+
+def pick_folder_dialog(initial_dir: str = "") -> Optional[str]:
+    """Открывает нативный диалог выбора папки в окне pywebview (или None если окна нет)."""
+    with _WEBVIEW_LOCK:
+        win = _ACTIVE_WEBVIEW_WINDOW
+        wv = _ACTIVE_WEBVIEW_MOD
+    if win is None or wv is None:
+        return None
+    file_dialog_cls = getattr(wv, "FileDialog", None)
+    folder_mode = getattr(file_dialog_cls, "FOLDER", None) if file_dialog_cls is not None else None
+    if folder_mode is None:
+        folder_mode = getattr(wv, "FOLDER_DIALOG", 20)
+    target_dir = initial_dir.strip() if initial_dir else str(Path.home())
+    try:
+        res = win.create_file_dialog(folder_mode, directory=target_dir)
+        return _normalize_dialog_result(res)
+    except Exception:
+        return None
 
 
 def _app_profile_dir() -> Path:
@@ -63,7 +128,10 @@ def open_with_pywebview(url: str, title: str = "CRM ИИ и Агенты") -> bo
     try:
         storage_dir = str(settings_mod.config_dir() / "webview_storage")
         Path(storage_dir).mkdir(parents=True, exist_ok=True)
-        webview.create_window(
+        wv_settings = getattr(webview, "settings", None)
+        if isinstance(wv_settings, dict):
+            wv_settings["ALLOW_DOWNLOADS"] = True
+        win = webview.create_window(
             title,
             url,
             width=1380,
@@ -71,7 +139,15 @@ def open_with_pywebview(url: str, title: str = "CRM ИИ и Агенты") -> bo
             min_size=(1000, 660),
             text_select=True,
         )
-        webview.start(private_mode=False, storage_path=storage_dir)
+        with _WEBVIEW_LOCK:
+            globals()["_ACTIVE_WEBVIEW_WINDOW"] = win
+            globals()["_ACTIVE_WEBVIEW_MOD"] = webview
+        try:
+            webview.start(private_mode=False, storage_path=storage_dir)
+        finally:
+            with _WEBVIEW_LOCK:
+                globals()["_ACTIVE_WEBVIEW_WINDOW"] = None
+                globals()["_ACTIVE_WEBVIEW_MOD"] = None
         return True
     except BaseException as exc:  # noqa: BLE001 — fallback на Edge/Chrome
         print(f"[{APP_NAME}] pywebview недоступен ({exc}), переключаюсь на app-окно браузера", file=sys.stderr)

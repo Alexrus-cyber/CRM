@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,7 +16,8 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+from unittest.mock import patch
 
 from launcher import crm_client, desktop_window, file_extract, harness_server
 
@@ -1186,6 +1188,192 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                     with self.assertRaises(urllib.error.HTTPError) as ctx403:
                         urllib.request.urlopen(req_bad_ext, timeout=5)
                     self.assertEqual(ctx403.exception.code, 403)
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_save_file_endpoint_sandbox_fallback_and_desktop_window(self) -> None:
+        from types import SimpleNamespace
+        from launcher import desktop_window
+
+        def fake_agent_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path.startswith("/sandbox/download"):
+                # Эмулируем 400 от старого агента, когда файл лежит только в локальном downloads/
+                raw = json.dumps({"error": "Файл не найден"}).encode("utf-8")
+                h.send_response(400)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+
+        def fake_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/api/agent/file/42":
+                blob = b"PNGDATA_OPERATOR"
+                h.send_response(200)
+                h.send_header("Content-Type", "image/png")
+                h.send_header("Content-Disposition", "attachment; filename=\"screen.png\"; filename*=UTF-8''%D1%81%D0%BA%D1%80%D0%B8%D0%BD%201.png")
+                h.send_header("Content-Length", str(len(blob)))
+                h.end_headers()
+                h.wfile.write(blob)
+                return
+            raw = json.dumps({"error": "Not found"}).encode("utf-8")
+            h.send_response(404)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        ag_srv, ag_port = self.start_json_server(fake_agent_handler)
+        crm_srv, crm_port = self.start_json_server(fake_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            ws_dir = Path(tmp) / "ws"
+            out_dir = Path(tmp) / "saved_out"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.workspace = str(ws_dir)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_dl"
+            srv._agent_port = ag_port
+
+            dl_dir = srv._sandbox_root() / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "отчёт.txt").write_text("Локальный файл sandbox", encoding="utf-8")
+
+            # Создаём локальную стенограмму через API
+            try:
+                srv.start()
+                req_tr = urllib.request.Request(
+                    f"{srv.base_url()}/api/agent/transcripts",
+                    data=json.dumps({"title": "Диалог 1", "fileName": "chat-1.md", "content": "# Стенограмма\nТекст"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_tr, timeout=5) as resp:
+                    tr_id = json.loads(resp.read().decode("utf-8"))["transcript"]["id"]
+
+                # 1. GET /api/ai/agent/sandbox?download=отчёт.txt проваливается в локальный downloads/ даже при HTTP 400 от агента
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{srv.base_url()}/api/ai/agent/sandbox?download={urllib.parse.quote('отчёт.txt')}",
+                        headers={"X-Harness-Token": srv.token},
+                    ),
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read().decode("utf-8"), "Локальный файл sandbox")
+
+                # 2. POST /api/app/save-file сохраняет по sandboxPath через диалог
+                saved_names: List[str] = []
+
+                def _saver(default_name: str) -> str:
+                    saved_names.append(default_name)
+                    return str(out_dir / default_name)
+
+                srv.set_file_saver(_saver)
+
+                req_sb = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"sandboxPath": "отчёт.txt", "name": "отчёт.txt"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_sb, timeout=5) as resp:
+                    r_sb = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_sb["ok"])
+                self.assertEqual((out_dir / "отчёт.txt").read_text(encoding="utf-8"), "Локальный файл sandbox")
+
+                # 3. Если в sandbox файла нет, но есть dataBase64 — сохраняется из dataBase64
+                req_b64 = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({
+                        "sandboxPath": "missing_on_disk.txt",
+                        "name": "fallback.txt",
+                        "dataBase64": base64.b64encode(b"FROM_BASE64").decode("ascii"),
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_b64, timeout=5) as resp:
+                    r_b64 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_b64["ok"])
+                self.assertEqual((out_dir / "fallback.txt").read_bytes(), b"FROM_BASE64")
+
+                # 4. Скачивание локальной стенограммы по url (/api/agent/transcripts/<id>?ht=...)
+                req_tr_dl = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"url": f"/api/agent/transcripts/{tr_id}?ht={srv.token}", "name": "chat-1.md"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_tr_dl, timeout=5) as resp:
+                    r_tr = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_tr["ok"])
+                self.assertEqual((out_dir / "chat-1.md").read_text(encoding="utf-8"), "# Стенограмма\nТекст")
+
+                # 5. Скачивание вложения Оператора с CRM с UTF-8 именем из Content-Disposition
+                req_op_dl = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"url": f"/api/agent/file/42?ht={srv.token}"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_op_dl, timeout=5) as resp:
+                    r_op = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_op["ok"])
+                self.assertEqual(r_op["name"], "скрин 1.png")
+                self.assertEqual((out_dir / "скрин 1.png").read_bytes(), b"PNGDATA_OPERATOR")
+
+                # 6. Отмена пользователем в диалоге ("") возвращает cancelled=True
+                srv.set_file_saver(lambda _name: "")
+                req_cancel = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"name": "a.txt", "dataBase64": base64.b64encode(b"x").decode("ascii")}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_cancel, timeout=5) as resp:
+                    r_cancel = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(r_cancel["ok"])
+                self.assertTrue(r_cancel["cancelled"])
+
+                # 7. Проверка pywebview ALLOW_DOWNLOADS и нативного save_file_dialog
+                calls: List[Tuple[Any, Dict[str, Any]]] = []
+
+                class _FakeWin:
+                    def create_file_dialog(self, mode: Any, **kwargs: Any) -> str:
+                        calls.append((mode, kwargs))
+                        return str(out_dir / kwargs.get("save_filename", "out.bin"))
+
+                fake_win = _FakeWin()
+                fake_wv = SimpleNamespace(
+                    settings={},
+                    FileDialog=SimpleNamespace(SAVE=30, FOLDER=20),
+                    windows=[fake_win],
+                    create_window=lambda *a, **kw: fake_win,
+                    start=lambda **kw: desktop_window.save_file_dialog("doc.pdf", initial_dir=str(out_dir)),
+                )
+                with patch.dict(sys.modules, {"webview": fake_wv}):
+                    self.assertTrue(desktop_window.open_with_pywebview("http://127.0.0.1:1/", "Test"))
+                self.assertTrue(fake_wv.settings.get("ALLOW_DOWNLOADS"))
+                self.assertEqual(calls[0][0], 30)
+                self.assertEqual(calls[0][1]["save_filename"], "doc.pdf")
             finally:
                 srv.shutdown()
                 ag_srv.shutdown()
