@@ -368,11 +368,12 @@ document.addEventListener("click", (ev) => {
   const id = btn.getAttribute("data-copy-target");
   const pre = id ? document.getElementById(id) : null;
   if (!pre) return;
-  navigator.clipboard?.writeText(pre.textContent || "").then(() => {
-    const old = btn.textContent;
-    btn.textContent = "Скопировано";
-    setTimeout(() => { btn.textContent = old; }, 1400);
-  }).catch(() => {});
+  const txt = pre.textContent || "";
+  navigator.clipboard?.writeText(txt).catch(() => {});
+  apiJson("/api/app/clipboard", { method: "POST", body: JSON.stringify({ text: txt }) }).catch(() => {});
+  const old = btn.textContent;
+  btn.textContent = "Скопировано";
+  setTimeout(() => { btn.textContent = old; }, 1400);
 });
 
 export async function readBrowserFileToAttachment(file) {
@@ -472,6 +473,320 @@ export function subscribeAppEvents(fn) {
   appState.listeners.add(fn);
   return () => appState.listeners.delete(fn);
 }
+
+export async function saveHarnessStatePatch(patch) {
+  if (!patch || typeof patch !== "object") return;
+  if (appState.boot) {
+    const cur = appState.boot.harnessState && typeof appState.boot.harnessState === "object"
+      ? { ...appState.boot.harnessState }
+      : {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === "agentSettings" && v && typeof v === "object") {
+        cur.agentSettings = { ...(cur.agentSettings || {}), ...v };
+      } else {
+        cur[k] = v;
+      }
+    }
+    appState.boot.harnessState = cur;
+  }
+  const res = await apiJson("/api/app/prefs", {
+    method: "POST",
+    body: JSON.stringify({ harnessState: patch }),
+  });
+  if (res?.harnessState && appState.boot) {
+    appState.boot.harnessState = res.harnessState;
+  }
+  return res;
+}
+
+export async function openExternalUrl(url) {
+  try {
+    const res = await apiJson("/api/app/open-external", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+    if (res?.ok) return true;
+  } catch {
+    /* fallback на window.open */
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+  return false;
+}
+
+export function splitRagChunksClient(text, chunkSize = 1600, overlap = 160) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  const out = [];
+  let pos = 0;
+  const n = clean.length;
+  while (pos < n) {
+    let end = Math.min(pos + chunkSize, n);
+    if (end < n) {
+      const nl = clean.lastIndexOf("\n", end);
+      if (nl > pos + Math.floor(chunkSize * 0.5)) end = nl;
+    }
+    const piece = clean.slice(pos, end).trim();
+    if (piece) out.push(piece);
+    if (end >= n) break;
+    pos = Math.max(end - overlap, pos + 1);
+  }
+  return out;
+}
+
+export async function uploadFilesToRag({ files, folderId = 0, suggestedFolderName = "", onStatus } = {}) {
+  const fileList = Array.from(files || []);
+  if (!fileList.length) return { ok: false, cancelled: true };
+
+  let targetId = Number(folderId || 0) || 0;
+  if (!targetId) {
+    const relName = fileList[0]?.webkitRelativePath ? String(fileList[0].webkitRelativePath).split("/")[0] : "";
+    const defName = (suggestedFolderName || relName || (fileList.length === 1 ? fileList[0].name.replace(/\.[^.]+$/, "") : "Документы RAG")).slice(0, 100);
+    const chosenName = await promptDialog({
+      title: "Создать папку RAG для загрузки",
+      message: `Выбрано файлов: ${fileList.length}. Укажите название новой папки базы знаний:`,
+      defaultValue: defName,
+      placeholder: "Название папки RAG",
+      confirmLabel: "Создать и загрузить",
+    });
+    if (chosenName === null) return { ok: false, cancelled: true };
+    const cleanName = chosenName.trim() || defName;
+    const created = await apiJson("/api/ai/rag", { method: "POST", body: JSON.stringify({ name: cleanName }) });
+    targetId = Number(created?.folder?.id || 0);
+    if (!targetId) throw new Error("Не удалось создать папку RAG");
+  }
+
+  const items = [];
+  let skipped = 0;
+  for (let i = 0; i < fileList.length; i++) {
+    const file = fileList[i];
+    if (onStatus) onStatus(`Чтение файлов: ${i + 1}/${fileList.length}…`);
+    try {
+      const parsed = await readBrowserFileToAttachment(file);
+      if (parsed?.text && String(parsed.text).trim()) {
+        const relPath = (file.webkitRelativePath || parsed.name || file.name || "file").slice(0, 400);
+        const chunks = splitRagChunksClient(parsed.text);
+        if (chunks.length) items.push({ path: relPath, chunks });
+        else skipped++;
+      } else {
+        skipped++;
+      }
+    } catch {
+      skipped++;
+    }
+  }
+  if (!items.length) {
+    throw new Error("В выбранных файлах не найден читаемый текст для RAG");
+  }
+
+  let totalAdded = 0;
+  let batch = [];
+  let batchChars = 0;
+  let uploadedItems = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    if (onStatus) onStatus(`Загрузка в базу: ${uploadedItems}/${items.length}…`);
+    const res = await apiJson("/api/ai/rag/chunks", {
+      method: "POST",
+      body: JSON.stringify({ folderId: targetId, items: batch }),
+    });
+    totalAdded += Number(res?.added || 0);
+    uploadedItems += batch.length;
+    batch = [];
+    batchChars = 0;
+  };
+  for (const item of items) {
+    const chLen = item.chunks.reduce((s, c) => s + c.length, 0);
+    if (batch.length && (batch.length >= 80 || batchChars + chLen > 2_000_000)) {
+      await flush();
+    }
+    batch.push(item);
+    batchChars += chLen;
+  }
+  await flush();
+  if (onStatus) onStatus(`✓ Загружено фрагментов: ${totalAdded}${skipped ? ` (пропущено файлов: ${skipped})` : ""}`);
+  return { ok: true, folderId: targetId, added: totalAdded, filesIndexed: items.length, skipped };
+}
+
+export async function importFolderToRagNative({ folderId = 0, folderName = "", onStatus } = {}) {
+  if (onStatus) onStatus("Выбор и индексация папки с ПК…");
+  const res = await apiJson("/api/app/rag/import-folder", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(folderId > 0 ? { folderId } : {}),
+      ...(folderName ? { folderName } : {}),
+    }),
+  });
+  if (res?.cancelled) {
+    if (onStatus) onStatus("");
+    return { ok: false, cancelled: true };
+  }
+  if (onStatus) {
+    onStatus(`✓ Загружено файлов: ${res.filesIndexed || 0}, фрагментов: ${res.addedChunks || 0}`);
+  }
+  return res;
+}
+
+async function readClipboardTextReliable() {
+  try {
+    if (navigator.clipboard?.readText) {
+      const txt = await navigator.clipboard.readText();
+      if (typeof txt === "string" && txt.length > 0) return txt;
+    }
+  } catch {
+    /* WebView2 / pywebview без разрешения Clipboard API */
+  }
+  try {
+    const res = await apiJson("/api/app/clipboard");
+    if (typeof res?.text === "string") return res.text;
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+async function writeClipboardTextReliable(text) {
+  const val = String(text || "");
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(val);
+  } catch {
+    /* ignore */
+  }
+  apiJson("/api/app/clipboard", { method: "POST", body: JSON.stringify({ text: val }) }).catch(() => {});
+}
+
+function isEditableInput(el) {
+  if (!el) return false;
+  if (el.tagName === "TEXTAREA") return !el.disabled && !el.readOnly;
+  if (el.tagName === "INPUT") {
+    const t = (el.type || "text").toLowerCase();
+    const textTypes = new Set(["text", "search", "url", "email", "password", "tel", "number"]);
+    return textTypes.has(t) && !el.disabled && !el.readOnly;
+  }
+  return Boolean(el.isContentEditable);
+}
+
+function initGlobalContextMenu() {
+  if (window.__crmContextMenuBound) return;
+  window.__crmContextMenuBound = true;
+  let activeMenu = null;
+
+  const closeMenu = () => {
+    if (activeMenu) {
+      activeMenu.remove();
+      activeMenu = null;
+    }
+  };
+
+  document.addEventListener("mousedown", (ev) => {
+    if (activeMenu && !activeMenu.contains(ev.target)) closeMenu();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeMenu();
+  });
+  window.addEventListener("blur", closeMenu);
+  window.addEventListener("resize", closeMenu);
+  document.addEventListener("scroll", closeMenu, true);
+
+  document.addEventListener("contextmenu", (ev) => {
+    if (ev.shiftKey) return;
+    const rawTarget = ev.target;
+    const field = rawTarget?.closest?.("input, textarea, [contenteditable='true']") || null;
+    const isInputOrTa = field && (field.tagName === "INPUT" || field.tagName === "TEXTAREA");
+    const editable = isEditableInput(field);
+    const selectionText = String(window.getSelection?.()?.toString() || "");
+    const fieldSelStart = isInputOrTa && typeof field.selectionStart === "number" ? field.selectionStart : 0;
+    const fieldSelEnd = isInputOrTa && typeof field.selectionEnd === "number" ? field.selectionEnd : 0;
+    const hasFieldSel = isInputOrTa && fieldSelEnd > fieldSelStart;
+    const isPassword = isInputOrTa && (field.type || "").toLowerCase() === "password";
+    const copyText = hasFieldSel ? (isPassword ? "" : String(field.value || "").slice(fieldSelStart, fieldSelEnd)) : selectionText;
+
+    if (!editable && !isInputOrTa && !copyText) return;
+
+    ev.preventDefault();
+    closeMenu();
+
+    const menu = document.createElement("div");
+    menu.className = "ctx-menu";
+    menu.setAttribute("role", "menu");
+
+    const addItem = (label, kbd, disabled, onClick) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctx-menu-item";
+      btn.disabled = Boolean(disabled);
+      btn.innerHTML = `<span>${esc(label)}</span>${kbd ? `<span class="ctx-menu-kbd">${esc(kbd)}</span>` : ""}`;
+      btn.onmousedown = (e) => e.preventDefault();
+      btn.onclick = async () => {
+        closeMenu();
+        await onClick();
+      };
+      menu.appendChild(btn);
+    };
+
+    if (editable) {
+      addItem("📥 Вставить", "Ctrl+V", false, async () => {
+        const clipText = await readClipboardTextReliable();
+        if (!clipText) return;
+        field.focus();
+        if (isInputOrTa) {
+          const val = String(field.value || "");
+          const s = Math.min(fieldSelStart, val.length);
+          const e = Math.min(Math.max(fieldSelEnd, s), val.length);
+          if (typeof field.setRangeText === "function" && (field.type || "text").toLowerCase() !== "number") {
+            field.setRangeText(clipText, s, e, "end");
+          } else {
+            field.value = val.slice(0, s) + clipText + val.slice(e);
+            try {
+              field.setSelectionRange(s + clipText.length, s + clipText.length);
+            } catch {}
+          }
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        } else if (field.isContentEditable) {
+          document.execCommand("insertText", false, clipText);
+        }
+      });
+      addItem("✂ Вырезать", "Ctrl+X", !hasFieldSel || isPassword, async () => {
+        if (!copyText) return;
+        await writeClipboardTextReliable(copyText);
+        field.focus();
+        if (isInputOrTa) {
+          const val = String(field.value || "");
+          if (typeof field.setRangeText === "function" && (field.type || "text").toLowerCase() !== "number") {
+            field.setRangeText("", fieldSelStart, fieldSelEnd, "end");
+          } else {
+            field.value = val.slice(0, fieldSelStart) + val.slice(fieldSelEnd);
+          }
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      });
+    }
+
+    addItem("📋 Копировать", "Ctrl+C", !copyText, async () => {
+      if (copyText) await writeClipboardTextReliable(copyText);
+    });
+
+    if (isInputOrTa) {
+      const sep = document.createElement("div");
+      sep.className = "ctx-menu-sep";
+      menu.appendChild(sep);
+      addItem("☑ Выделить всё", "Ctrl+A", !String(field.value || "").length, () => {
+        field.focus();
+        field.select();
+      });
+    }
+
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(ev.clientX, Math.max(6, window.innerWidth - rect.width - 8));
+    const y = Math.min(ev.clientY, Math.max(6, window.innerHeight - rect.height - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    activeMenu = menu;
+  });
+}
+initGlobalContextMenu();
 
 function applyTheme(theme) {
   const dark = theme !== "light";

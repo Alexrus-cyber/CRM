@@ -6,26 +6,15 @@ import {
   esc,
   formatBytes,
   formatTokens,
+  importFolderToRagNative,
   promptDialog,
   readBrowserFileToAttachment,
   readClipboardImages,
   renderMarkdown,
   showToast,
   subscribeAppEvents,
+  uploadFilesToRag,
 } from "/app.js";
-
-function splitIntoChunks(text, chunkSize = 1800, overlap = 200) {
-  const clean = String(text || "").replace(/\r\n/g, "\n").trim();
-  if (!clean) return [];
-  const out = [];
-  let i = 0;
-  while (i < clean.length) {
-    out.push(clean.slice(i, i + chunkSize));
-    if (i + chunkSize >= clean.length) break;
-    i += Math.max(200, chunkSize - overlap);
-  }
-  return out;
-}
 
 export function mountChatTab(root, ctx) {
   const bootState = ctx.getState();
@@ -93,11 +82,11 @@ export function mountChatTab(root, ctx) {
           <div id="chat-list" class="item-list"></div>
         </div>
 
-        <div class="card" id="chat-rag-card" ${limits.rag === false ? 'style="opacity:0.6"' : ""}>
+        <div class="card rag-drop-zone" id="chat-rag-card" ${limits.rag === false ? 'style="opacity:0.6"' : ""}>
           <div class="row-between mb-2">
             <div>
               <div style="font-weight:600;">База знаний (RAG)</div>
-              <div class="muted" style="font-size:11px;">${limits.rag === false ? "Недоступно для вашей роли" : "Папки с документами"}</div>
+              <div class="muted" style="font-size:11px;">${limits.rag === false ? "Недоступно для вашей роли" : "Папки и файлы прямо в приложении"}</div>
             </div>
             <button type="button" id="rag-refresh-btn" class="btn btn-xs">↻</button>
           </div>
@@ -108,13 +97,10 @@ export function mountChatTab(root, ctx) {
           <div id="rag-folder-list" class="item-list" style="max-height:170px;"></div>
           <div class="row mt-2" ${limits.rag === false ? 'style="display:none"' : ""}>
             <label class="btn btn-sm" style="flex:1; cursor:pointer;">
-              📄 Загрузить файлы
+              📄 Файлы
               <input id="rag-files-input" type="file" multiple hidden />
             </label>
-            <label class="btn btn-sm" style="flex:1; cursor:pointer;">
-              📁 Папка ПК
-              <input id="rag-dir-input" type="file" webkitdirectory directory multiple hidden />
-            </label>
+            <button type="button" id="rag-dir-btn" class="btn btn-sm" style="flex:1;">📁 Папка ПК</button>
           </div>
           <div id="rag-upload-status" class="muted mt-1" style="font-size:11px;"></div>
 
@@ -807,7 +793,7 @@ export function mountChatTab(root, ctx) {
   };
 
   root.querySelector("#rag-refresh-btn").onclick = refreshRag;
-  root.querySelector("#rag-create-btn").onclick = async () => {
+  const createRagFolder = async () => {
     const inp = root.querySelector("#rag-new-name");
     const name = inp.value.trim();
     if (!name) return;
@@ -821,48 +807,75 @@ export function mountChatTab(root, ctx) {
       showToast(err.message, "error");
     }
   };
+  root.querySelector("#rag-create-btn").onclick = createRagFolder;
+  root.querySelector("#rag-new-name").onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); createRagFolder(); }
+  };
 
   async function uploadRagFiles(fileList) {
     if (!fileList || !fileList.length) return;
-    if (!st.selectedRagId) {
-      showToast("Сначала выберите или создайте папку RAG слева", "error");
-      return;
-    }
     const statusEl = root.querySelector("#rag-upload-status");
-    statusEl.textContent = `Индексация ${fileList.length} файл(ов)…`;
-    const batch = [];
-    for (const file of fileList) {
-      try {
-        const parsed = await readBrowserFileToAttachment(file);
-        if (parsed.text) {
-          const chunks = splitIntoChunks(parsed.text);
-          if (chunks.length) batch.push({ path: file.webkitRelativePath || file.name, chunks });
-        }
-      } catch {
-        /* skip */
-      }
-    }
-    if (!batch.length) {
-      statusEl.textContent = "Нет текстовых данных для индексации";
-      return;
-    }
     try {
-      const res = await apiJson("/api/ai/rag/chunks", {
-        method: "POST",
-        body: JSON.stringify({ folderId: st.selectedRagId, items: batch }),
+      const res = await uploadFilesToRag({
+        files: fileList,
+        folderId: st.selectedRagId,
+        onStatus: (msg) => { statusEl.textContent = msg; },
       });
-      statusEl.textContent = `✓ Загружено фрагментов: ${res.added}`;
+      if (res?.cancelled) {
+        statusEl.textContent = "";
+        return;
+      }
+      if (res?.folderId) st.selectedRagId = res.folderId;
       await refreshRag();
+      showToast(`Загружено в RAG: ${res.added || 0} фрагм.`, "ok");
     } catch (err) {
       statusEl.textContent = `Ошибка: ${err.message}`;
       showToast(err.message, "error");
     }
   }
 
-  root.querySelector("#rag-files-input").onchange = (ev) => uploadRagFiles(ev.target.files);
-  root.querySelector("#rag-dir-input").onchange = (ev) => uploadRagFiles(ev.target.files);
+  root.querySelector("#rag-files-input").onchange = async (ev) => {
+    await uploadRagFiles(ev.target.files);
+    ev.target.value = "";
+  };
+  const elRagDirBtn = root.querySelector("#rag-dir-btn");
+  if (elRagDirBtn) {
+    elRagDirBtn.onclick = async () => {
+      const statusEl = root.querySelector("#rag-upload-status");
+      elRagDirBtn.disabled = true;
+      try {
+        const res = await importFolderToRagNative({
+          folderId: st.selectedRagId,
+          onStatus: (msg) => { statusEl.textContent = msg; },
+        });
+        if (res?.ok && res.folder?.id) {
+          st.selectedRagId = res.folder.id;
+          await refreshRag();
+          showToast(`Папка загружена в RAG (${res.filesIndexed} файлов)`, "ok");
+        }
+      } catch (err) {
+        statusEl.textContent = `Ошибка: ${err.message}`;
+        showToast(err.message, "error");
+      } finally {
+        elRagDirBtn.disabled = false;
+      }
+    };
+  }
+  const elRagCard = root.querySelector("#chat-rag-card");
+  if (elRagCard && limits.rag !== false) {
+    elRagCard.ondragover = (ev) => {
+      ev.preventDefault();
+      elRagCard.classList.add("drag-over");
+    };
+    elRagCard.ondragleave = () => elRagCard.classList.remove("drag-over");
+    elRagCard.ondrop = async (ev) => {
+      ev.preventDefault();
+      elRagCard.classList.remove("drag-over");
+      if (ev.dataTransfer?.files?.length) await uploadRagFiles(ev.dataTransfer.files);
+    };
+  }
 
-  root.querySelector("#rag-search-btn").onclick = async () => {
+  const runRagSearch = async () => {
     if (!st.selectedRagId) {
       showToast("Выберите папку RAG", "error");
       return;
@@ -882,6 +895,10 @@ export function mountChatTab(root, ctx) {
     } catch (err) {
       showToast(err.message, "error");
     }
+  };
+  root.querySelector("#rag-search-btn").onclick = runRagSearch;
+  root.querySelector("#rag-search-q").onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); runRagSearch(); }
   };
 
   async function addFiles(files) {

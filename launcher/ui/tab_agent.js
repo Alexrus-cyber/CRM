@@ -7,13 +7,17 @@ import {
   formatBytes,
   formatDateTime,
   formatTokens,
+  importFolderToRagNative,
+  openExternalUrl,
   promptDialog,
   readBrowserFileToAttachment,
   readClipboardImages,
   renderMarkdown,
+  saveHarnessStatePatch,
   showToast,
   subscribeAppEvents,
   triggerFileDownload,
+  uploadFilesToRag,
   withHtQuery,
 } from "/app.js";
 
@@ -28,6 +32,17 @@ export function mountAgentTab(root, ctx) {
   const presets = bootState.presets || {};
   const reasoningModes = bootState.reasoningModes || [];
   const limits = profile.limits || {};
+  const savedAg = bootState.harnessState?.agentSettings || {};
+  const savedLocalModel = bootState.harnessState?.localModel || bootState.localSettings || {};
+  const initMaxSteps = savedAg.maxSteps !== undefined && savedAg.maxSteps !== null && savedAg.maxSteps !== ""
+    ? Math.max(0, Math.trunc(Number(savedAg.maxSteps)))
+    : 60;
+  const initTemp = savedAg.temperature !== undefined && savedAg.temperature !== null && savedAg.temperature !== ""
+    ? Number(savedAg.temperature)
+    : null;
+  const initRagChunks = savedAg.ragChunks !== undefined && savedAg.ragChunks !== null && savedAg.ragChunks !== ""
+    ? Math.max(1, Math.trunc(Number(savedAg.ragChunks)))
+    : 8;
 
   const st = {
     subtab: "chat",
@@ -43,26 +58,37 @@ export function mountAgentTab(root, ctx) {
     approvals: [],
 
     sandbox: { available: false, files: [], items: [], rootFiles: [], projects: [], processes: [], totalProjects: 0, totalFiles: 0, totalSize: 0, root: "" },
-    sandboxProject: "",
+    sandboxProject: String(savedAg.sandboxProject || ""),
+    contextSource: savedAg.contextSource === "github" ? "github" : "rag",
     ragFolders: [],
-    selectedRagId: 0,
-    ragChunks: 8,
-    ragFull: false,
+    selectedRagId: Number(savedAg.ragFolderId || 0) || 0,
+    ragChunks: Number.isFinite(initRagChunks) ? initRagChunks : 8,
+    ragFull: Boolean(savedAg.ragFull),
     transcripts: [],
-    github: { connected: false, repos: [], branches: [], owner: "", repo: "", branch: "main", enabled: false },
+    github: {
+      connected: false,
+      oauthAvailable: false,
+      login: "",
+      repos: [],
+      branches: [],
+      owner: String(savedAg.githubOwner || ""),
+      repo: String(savedAg.githubRepo || ""),
+      branch: String(savedAg.githubBranch || "main"),
+      enabled: Boolean(savedAg.githubEnabled),
+    },
 
     settings: {
-      baseUrl: bootState.localSettings?.baseUrl || "http://127.0.0.1:1234/v1",
+      baseUrl: String(savedAg.baseUrl || savedLocalModel.baseUrl || "http://127.0.0.1:1234/v1"),
       apiKey: "",
-      model: bootState.localSettings?.model || "",
-      maxSteps: 60,
-      temperature: null,
+      model: String(savedAg.model || savedLocalModel.model || ""),
+      maxSteps: Number.isFinite(initMaxSteps) ? initMaxSteps : 60,
+      temperature: Number.isFinite(initTemp) ? initTemp : null,
       topP: null,
       maxTokens: null,
-      reasoning: "default",
+      reasoning: String(savedAg.reasoning || "default"),
       contextLimit: 0,
-      trustLevel: "verified",
-      systemPrompt: "",
+      trustLevel: ["verified", "full", "none"].includes(savedAg.trustLevel) ? savedAg.trustLevel : "verified",
+      systemPrompt: String(savedAg.systemPrompt || ""),
     },
 
     // Субагенты и Надсмотрщик
@@ -128,15 +154,34 @@ export function mountAgentTab(root, ctx) {
             <div class="card">
               <div style="font-weight:600;" class="mb-2">Быстрый контекст</div>
               <label class="field-label">Проект Sandbox</label>
-              <input id="ag-quick-project" class="input input-sm mb-2" placeholder="например my-site" />
+              <input id="ag-quick-project" class="input input-sm mb-2" value="${esc(st.sandboxProject)}" placeholder="например my-site" />
               <label class="field-label">Доверие</label>
               <select id="ag-quick-trust" class="select select-sm mb-2">
-                <option value="verified">Проверенные (запрос опасных)</option>
-                <option value="full">Полное (без пауз в Sandbox)</option>
-                <option value="none">Минимальное (спрашивать всё)</option>
+                <option value="verified" ${st.settings.trustLevel === "verified" ? "selected" : ""}>Проверенные (запрос опасных)</option>
+                <option value="full" ${st.settings.trustLevel === "full" ? "selected" : ""}>Полное (без пауз в Sandbox)</option>
+                <option value="none" ${st.settings.trustLevel === "none" ? "selected" : ""}>Минимальное (спрашивать всё)</option>
               </select>
-              <label class="field-label">RAG-папка</label>
-              <select id="ag-quick-rag" class="select select-sm"></select>
+              <label class="field-label">Источник контекста</label>
+              <div class="ctx-mode-tabs" role="group">
+                <button type="button" class="ctx-mode-tab ${st.contextSource === "rag" ? "active" : ""}" data-ctx-src="rag">📚 RAG окружение</button>
+                <button type="button" class="ctx-mode-tab ${st.contextSource === "github" ? "active" : ""}" data-ctx-src="github">🐙 GitHub ветка</button>
+              </div>
+              <div id="ag-quick-rag-wrap" ${st.contextSource === "rag" ? "" : "hidden"}>
+                <div class="row mb-1">
+                  <select id="ag-quick-rag" class="select select-sm" style="flex:1"></select>
+                  <button type="button" id="ag-quick-rag-new" class="btn btn-xs" title="Новая папка RAG">+</button>
+                </div>
+                <div class="row" ${limits.rag === false ? 'style="display:none"' : ""}>
+                  <label class="btn btn-xs" style="flex:1; cursor:pointer; text-align:center;">
+                    📄 Файлы
+                    <input id="ag-quick-rag-files" type="file" multiple hidden />
+                  </label>
+                  <button type="button" id="ag-quick-rag-dir" class="btn btn-xs" style="flex:1;">📁 Папка ПК</button>
+                </div>
+              </div>
+              <div id="ag-quick-gh-wrap" ${st.contextSource === "github" ? "" : "hidden"}>
+                <div id="ag-quick-gh-body" class="muted" style="font-size:11.5px;">Загрузка GitHub…</div>
+              </div>
             </div>
           </aside>
 
@@ -205,28 +250,41 @@ export function mountAgentTab(root, ctx) {
               <div>
                 <label class="field-label">Раздумья</label>
                 <select id="ag-reasoning" class="select select-sm">
-                  ${reasoningModes.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}
+                  ${reasoningModes.map(([v, l]) => `<option value="${esc(v)}" ${st.settings.reasoning === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
                 </select>
               </div>
               <div>
-                <label class="field-label">Макс. шагов</label>
-                <input id="ag-max-steps" type="number" class="input input-sm" value="60" />
+                <label class="field-label">Макс. шагов (0 = безлимит)</label>
+                <input id="ag-max-steps" type="number" min="0" class="input input-sm" value="${esc(String(st.settings.maxSteps))}" />
               </div>
               <div>
                 <label class="field-label">Temperature</label>
-                <input id="ag-temp" type="number" step="0.05" class="input input-sm" placeholder="авто" />
+                <input id="ag-temp" type="number" step="0.05" class="input input-sm" value="${st.settings.temperature !== null ? esc(String(st.settings.temperature)) : ""}" placeholder="авто" />
               </div>
             </div>
             <div class="mt-2">
               <label class="field-label">Системная инструкция (добавляется к Агенту)</label>
-              <textarea id="ag-system-prompt" class="textarea" rows="3" placeholder="Дополнительные правила работы Агента…"></textarea>
+              <textarea id="ag-system-prompt" class="textarea" rows="3" placeholder="Дополнительные правила работы Агента…">${esc(st.settings.systemPrompt)}</textarea>
             </div>
-            <button type="button" id="ag-save-cfg-btn" class="btn btn-sm btn-primary mt-2">💾 Сохранить в настройки CRM</button>
+            <div class="row mt-2">
+              <button type="button" id="ag-save-cfg-btn" class="btn btn-sm btn-primary">💾 Сохранить настройки Агента</button>
+              <span id="ag-cfg-save-status" class="muted" style="font-size:11px;"></span>
+            </div>
           </div>
 
           <div class="col">
-            <div class="card">
-              <div style="font-weight:600; font-size:14px;" class="mb-2">📚 База знаний (RAG)</div>
+            <div class="card rag-drop-zone" id="ag-rag-card" ${limits.rag === false ? 'style="opacity:0.6"' : ""}>
+              <div class="row-between mb-2">
+                <div style="font-weight:600; font-size:14px;">📚 База знаний (RAG)</div>
+                <div class="row">
+                  <button type="button" id="ag-rag-refresh" class="btn btn-xs" title="Обновить список папок">↻</button>
+                  <button type="button" id="ag-rag-del-btn" class="btn btn-xs btn-danger" title="Удалить выбранную папку" ${limits.rag === false ? "disabled" : ""}>🗑</button>
+                </div>
+              </div>
+              <div class="row mb-2" ${limits.rag === false ? 'style="display:none"' : ""}>
+                <input id="ag-rag-new-name" class="input input-sm" style="flex:1" placeholder="Новая папка RAG" />
+                <button type="button" id="ag-rag-create-btn" class="btn btn-sm">+</button>
+              </div>
               <div class="grid-2">
                 <div>
                   <label class="field-label">RAG-папка</label>
@@ -235,10 +293,25 @@ export function mountAgentTab(root, ctx) {
                 <div>
                   <label class="field-label">Фрагментов (или Вся база)</label>
                   <div class="row">
-                    <input id="ag-cfg-rag-chunks" type="number" class="input input-sm" style="width:70px" value="8" />
-                    <label class="row" style="font-size:11px;"><input id="ag-cfg-rag-full" type="checkbox" /> Вся база</label>
+                    <input id="ag-cfg-rag-chunks" type="number" min="1" class="input input-sm" style="width:70px" value="${esc(String(st.ragChunks))}" />
+                    <label class="row" style="font-size:11px; cursor:pointer;"><input id="ag-cfg-rag-full" type="checkbox" ${st.ragFull ? "checked" : ""} /> Вся база</label>
                   </div>
                 </div>
+              </div>
+              <div class="row mt-2" ${limits.rag === false ? 'style="display:none"' : ""}>
+                <label class="btn btn-sm" style="flex:1; cursor:pointer; text-align:center;">
+                  📄 Загрузить файлы
+                  <input id="ag-rag-files-input" type="file" multiple hidden />
+                </label>
+                <button type="button" id="ag-rag-dir-btn" class="btn btn-sm" style="flex:1;">📁 Загрузить папку ПК</button>
+              </div>
+              <div id="ag-rag-upload-status" class="muted mt-1" style="font-size:11px;"></div>
+              <div class="mt-2" ${limits.rag === false ? 'style="display:none"' : ""}>
+                <div class="row">
+                  <input id="ag-rag-search-q" class="input input-sm" style="flex:1" placeholder="Проверить поиск в выбранной папке…" />
+                  <button type="button" id="ag-rag-search-btn" class="btn btn-xs">Найти</button>
+                </div>
+                <div id="ag-rag-search-results" class="col mt-1" style="max-height:110px; overflow-y:auto;"></div>
               </div>
             </div>
 
@@ -300,7 +373,7 @@ export function mountAgentTab(root, ctx) {
       st.subtab = id;
       root.querySelectorAll("[data-ag-subtab]").forEach((b) => b.classList.toggle("active", b.getAttribute("data-ag-subtab") === id));
       root.querySelectorAll(".ag-subpanel").forEach((p) => { p.hidden = p.id !== `ag-panel-${id}`; });
-      if (id === "chat") { refreshConvs({ background: true, syncActive: true }); }
+      if (id === "chat") { refreshConvs({ background: true, syncActive: true }); refreshRagList(); }
       if (id === "config") { loadRagAndGithub(); }
       if (id === "sandbox") { refreshSandbox(); refreshTranscripts(); }
       if (id === "subagents") { refreshSubagents(); }
@@ -790,15 +863,64 @@ export function mountAgentTab(root, ctx) {
     st.settings.apiKey = root.querySelector("#ag-api-key").value.trim();
     st.settings.model = root.querySelector("#ag-model").value.trim();
     st.settings.reasoning = root.querySelector("#ag-reasoning").value || "default";
-    st.settings.maxSteps = Number(root.querySelector("#ag-max-steps").value || 60) || 60;
+    const rawSteps = root.querySelector("#ag-max-steps").value.trim();
+    const parsedSteps = rawSteps === "" ? 60 : Number(rawSteps);
+    st.settings.maxSteps = Number.isFinite(parsedSteps) && parsedSteps >= 0 ? Math.trunc(parsedSteps) : 60;
     const t = root.querySelector("#ag-temp").value.trim();
-    st.settings.temperature = t === "" ? null : Number(t);
+    const parsedTemp = t === "" ? null : Number(t);
+    st.settings.temperature = Number.isFinite(parsedTemp) ? parsedTemp : null;
     st.settings.systemPrompt = root.querySelector("#ag-system-prompt").value;
     st.settings.trustLevel = root.querySelector("#ag-quick-trust").value || "verified";
     st.sandboxProject = root.querySelector("#ag-quick-project").value.trim();
-    st.selectedRagId = Number(root.querySelector("#ag-quick-rag").value || 0) || 0;
-    st.ragChunks = Number(root.querySelector("#ag-cfg-rag-chunks").value || 8) || 0;
+    const quickRagEl = root.querySelector("#ag-quick-rag");
+    const cfgRagEl = root.querySelector("#ag-cfg-rag");
+    const ragVal = st.subtab === "config" && cfgRagEl ? cfgRagEl.value : (quickRagEl ? quickRagEl.value : cfgRagEl?.value);
+    st.selectedRagId = Number(ragVal || st.selectedRagId || 0) || 0;
+    const rawRc = root.querySelector("#ag-cfg-rag-chunks").value.trim();
+    const parsedRc = rawRc === "" ? 8 : Number(rawRc);
+    st.ragChunks = Number.isFinite(parsedRc) && parsedRc >= 1 ? Math.trunc(parsedRc) : 8;
     st.ragFull = Boolean(root.querySelector("#ag-cfg-rag-full").checked);
+  }
+
+  let _persistTimer = null;
+  function buildAgentSettingsPatch() {
+    syncAgentSettingsFromDom();
+    return {
+      localModel: {
+        baseUrl: st.settings.baseUrl,
+        model: st.settings.model,
+        ...(st.settings.apiKey ? { apiKey: st.settings.apiKey } : {}),
+      },
+      agentSettings: {
+        baseUrl: st.settings.baseUrl,
+        model: st.settings.model,
+        reasoning: st.settings.reasoning,
+        maxSteps: st.settings.maxSteps,
+        temperature: st.settings.temperature,
+        systemPrompt: st.settings.systemPrompt,
+        trustLevel: st.settings.trustLevel,
+        sandboxProject: st.sandboxProject,
+        contextSource: st.contextSource,
+        ragFolderId: st.selectedRagId,
+        ragChunks: st.ragChunks,
+        ragFull: st.ragFull,
+        githubEnabled: st.contextSource === "github" && Boolean(st.github.connected),
+        githubOwner: st.github.owner,
+        githubRepo: st.github.repo,
+        githubBranch: st.github.branch,
+      },
+    };
+  }
+
+  function persistAgentPrefs(immediate = false) {
+    const run = () => saveHarnessStatePatch(buildAgentSettingsPatch()).catch(() => {});
+    if (_persistTimer) {
+      clearTimeout(_persistTimer);
+      _persistTimer = null;
+    }
+    if (immediate) return run();
+    _persistTimer = setTimeout(run, 260);
+    return Promise.resolve();
   }
 
   function sanitizeActionForDb(a) {
@@ -870,10 +992,10 @@ export function mountAgentTab(root, ctx) {
           maxSteps: st.settings.maxSteps,
           trustLevel: st.settings.trustLevel,
           sandboxProject: st.sandboxProject,
-          ragFolderId: st.selectedRagId,
+          ragFolderId: st.contextSource === "rag" ? st.selectedRagId : 0,
           ragChunks: st.ragChunks,
           ragFull: st.ragFull,
-          githubEnabled: st.github.enabled,
+          githubEnabled: st.contextSource === "github" && Boolean(st.github.connected && st.github.owner && st.github.repo),
           githubOwner: st.github.owner,
           githubRepo: st.github.repo,
           githubBranch: st.github.branch,
@@ -1243,6 +1365,7 @@ export function mountAgentTab(root, ctx) {
     if (!p) return;
     if (p.base_url) root.querySelector("#ag-base-url").value = p.base_url;
     if (p.model) root.querySelector("#ag-model").value = p.model;
+    persistAgentPrefs(true);
   };
   root.querySelector("#ag-fetch-models").onclick = async () => {
     syncAgentSettingsFromDom();
@@ -1257,35 +1380,62 @@ export function mountAgentTab(root, ctx) {
       showToast(err.message, "error");
     }
   };
+
+  // Автосохранение всех настроек Агента, чтобы они никогда не сбрасывались
+  [
+    "#ag-reasoning",
+    "#ag-quick-trust",
+    "#ag-cfg-rag-full",
+  ].forEach((sel) => {
+    const el = root.querySelector(sel);
+    if (el) el.onchange = () => persistAgentPrefs(true);
+  });
+  [
+    "#ag-base-url",
+    "#ag-model",
+    "#ag-max-steps",
+    "#ag-temp",
+    "#ag-system-prompt",
+    "#ag-quick-project",
+    "#ag-cfg-rag-chunks",
+  ].forEach((sel) => {
+    const el = root.querySelector(sel);
+    if (el) {
+      el.oninput = () => persistAgentPrefs(false);
+      el.onchange = () => persistAgentPrefs(true);
+    }
+  });
+
   root.querySelector("#ag-save-cfg-btn").onclick = async () => {
-    syncAgentSettingsFromDom();
-    await apiJson("/api/app/prefs", {
-      method: "POST",
-      body: JSON.stringify({
-        localModel: { baseUrl: st.settings.baseUrl, model: st.settings.model, apiKey: st.settings.apiKey },
-      }),
-    }).catch(() => {});
+    const statusEl = root.querySelector("#ag-cfg-save-status");
     try {
-      const saved = await apiJson("/api/ai/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          baseUrl: st.settings.baseUrl,
-          model: st.settings.model,
-          ...(st.settings.apiKey ? { apiKey: st.settings.apiKey } : {}),
-        }),
-      });
-      const s = saved?.settings || {};
-      const keyInp = root.querySelector("#ag-api-key");
-      if (keyInp) {
-        keyInp.placeholder = s.hasApiKey ? `В БД CRM: ${s.apiKeyHint || "сохранён"} (оставьте пустым чтобы использовать)` : "Пусто — из БД CRM или без ключа";
+      await saveHarnessStatePatch(buildAgentSettingsPatch());
+      let crmSavedMsg = "Настройки Агента сохранены в приложении";
+      try {
+        const saved = await apiJson("/api/ai/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            baseUrl: st.settings.baseUrl,
+            model: st.settings.model,
+            ...(st.settings.apiKey ? { apiKey: st.settings.apiKey } : {}),
+          }),
+        });
+        const s = saved?.settings || {};
+        const keyInp = root.querySelector("#ag-api-key");
+        if (keyInp) {
+          keyInp.placeholder = s.hasApiKey ? `В БД CRM: ${s.apiKeyHint || "сохранён"} (оставьте пустым чтобы использовать)` : "Пусто — из БД CRM или без ключа";
+        }
+        crmSavedMsg = "Настройки Агента сохранены (в приложении и БД CRM)";
+      } catch (err) {
+        if (!(err.status === 400 && /127\.0\.0\.1|localhost|запрещ/i.test(err.message || ""))) {
+          /* локальные настройки уже сохранены — предупреждаем мягко */
+          crmSavedMsg = `Сохранено в приложении (БД CRM: ${err.message})`;
+        }
       }
-      showToast("Настройки Агента сохранены в БД CRM", "ok");
+      if (statusEl) statusEl.textContent = "✓ Сохранено";
+      showToast(crmSavedMsg, "ok");
     } catch (err) {
-      if (err.status === 400 && /127\.0\.0\.1|localhost|запрещ/i.test(err.message || "")) {
-        showToast("Локальные настройки Агента сохранены в приложении", "ok");
-      } else {
-        showToast(err.message, "error");
-      }
+      showToast(err.message, "error");
     }
   };
 
@@ -1293,12 +1443,12 @@ export function mountAgentTab(root, ctx) {
     try {
       const res = await apiJson("/api/ai/settings");
       const s = res?.settings || {};
-      if (s.baseUrl) {
+      if (!st.settings.baseUrl && s.baseUrl) {
         st.settings.baseUrl = s.baseUrl;
         const el = root.querySelector("#ag-base-url");
         if (el) el.value = s.baseUrl;
       }
-      if (s.model) {
+      if (!st.settings.model && s.model) {
         st.settings.model = s.model;
         const el = root.querySelector("#ag-model");
         if (el) el.value = s.model;
@@ -1312,53 +1462,545 @@ export function mountAgentTab(root, ctx) {
     }
   }
 
-  async function loadRagAndGithub() {
-    if (limits.rag !== false) {
-      try {
-        const r = await apiJson("/api/ai/rag");
-        st.ragFolders = r.folders || [];
-        const opts = `<option value="0">Без папки (RAG выкл.)</option>` +
-          st.ragFolders.map((f) => `<option value="${f.id}">${esc(f.name)} (${f.filesCount})</option>`).join("");
-        root.querySelector("#ag-quick-rag").innerHTML = opts;
-        root.querySelector("#ag-cfg-rag").innerHTML = opts;
-      } catch {}
+  function renderRagSelects() {
+    const opts = `<option value="0">Без папки (RAG выкл.)</option>` +
+      st.ragFolders.map((f) => `<option value="${f.id}">${esc(f.name)} (${f.filesCount || 0})</option>`).join("");
+    const quickSel = root.querySelector("#ag-quick-rag");
+    const cfgSel = root.querySelector("#ag-cfg-rag");
+    const validId = st.ragFolders.some((f) => Number(f.id) === Number(st.selectedRagId)) ? Number(st.selectedRagId) : 0;
+    st.selectedRagId = validId;
+    if (quickSel) {
+      quickSel.innerHTML = opts;
+      quickSel.value = String(validId);
     }
+    if (cfgSel) {
+      cfgSel.innerHTML = opts;
+      cfgSel.value = String(validId);
+    }
+  }
+
+  async function refreshRagList() {
+    if (limits.rag === false) return;
     try {
-      const gh = await apiJson("/api/github/connection");
-      st.github.connected = Boolean(gh.connected);
-      const box = root.querySelector("#ag-gh-box");
-      if (!gh.connected) {
-        box.innerHTML = `GitHub не подключён в профиле CRM. Подключите его на сайте CRM, после чего выберите репозиторий здесь.`;
+      const r = await apiJson("/api/ai/rag");
+      st.ragFolders = r.folders || [];
+      renderRagSelects();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const onRagFolderSelected = (val) => {
+    st.selectedRagId = Number(val || 0) || 0;
+    renderRagSelects();
+    persistAgentPrefs(true);
+  };
+  root.querySelector("#ag-quick-rag").onchange = (ev) => onRagFolderSelected(ev.target.value);
+  root.querySelector("#ag-cfg-rag").onchange = (ev) => onRagFolderSelected(ev.target.value);
+
+  async function createRagFolderDialog(defaultName = "") {
+    const name = defaultName || await promptDialog({
+      title: "Создать папку RAG",
+      defaultValue: "",
+      placeholder: "Например: Документация проекта",
+      confirmLabel: "Создать",
+    });
+    if (!name || !String(name).trim()) return;
+    try {
+      const res = await apiJson("/api/ai/rag", {
+        method: "POST",
+        body: JSON.stringify({ name: String(name).trim() }),
+      });
+      if (res?.folder?.id) st.selectedRagId = Number(res.folder.id);
+      await refreshRagList();
+      persistAgentPrefs(true);
+      showToast(`Папка RAG «${String(name).trim()}» создана`, "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  async function handleAgentRagFiles(fileList, statusTarget) {
+    if (!fileList || !fileList.length) return;
+    const stEl = statusTarget || root.querySelector("#ag-rag-upload-status");
+    try {
+      const res = await uploadFilesToRag({
+        files: fileList,
+        folderId: st.selectedRagId,
+        onStatus: (msg) => { if (stEl) stEl.textContent = msg; },
+      });
+      if (res?.cancelled) {
+        if (stEl) stEl.textContent = "";
         return;
       }
-      const acc = gh.account || gh.connection || {};
-      st.github.enabled = Boolean(acc.enabled);
-      st.github.owner = acc.selectedOwner || "";
-      st.github.repo = acc.selectedRepo || "";
-      st.github.branch = acc.selectedBranch || "main";
-      const reposRes = await apiJson("/api/github/repos").catch(() => ({ repos: [] }));
-      st.github.repos = reposRes.repos || [];
-      box.innerHTML = `
-        <div class="row mb-2">
-          <span class="badge badge-emerald">✓ @${esc(acc.login || "")}</span>
-          <label class="row" style="font-size:11.5px; cursor:pointer;">
-            <input id="ag-gh-en" type="checkbox" ${st.github.enabled ? "checked" : ""} /> Включить контекст репозитория
-          </label>
-        </div>
-        <select id="ag-gh-repo" class="select select-sm mb-2">
-          <option value="">— выберите репозиторий —</option>
-          ${st.github.repos.map((r) => `<option value="${esc(r.fullName)}" ${r.fullName === `${st.github.owner}/${st.github.repo}` ? "selected" : ""}>${esc(r.fullName)}</option>`).join("")}
-        </select>
-        <input id="ag-gh-branch" class="input input-sm" value="${esc(st.github.branch)}" placeholder="ветка (main)" />
-      `;
-      box.querySelector("#ag-gh-en").onchange = (ev) => { st.github.enabled = ev.target.checked; };
-      box.querySelector("#ag-gh-repo").onchange = (ev) => {
+      if (res?.folderId) st.selectedRagId = Number(res.folderId);
+      await refreshRagList();
+      persistAgentPrefs(true);
+      showToast(`Загружено в RAG: ${res.added || 0} фрагм.`, "ok");
+    } catch (err) {
+      if (stEl) stEl.textContent = `Ошибка: ${err.message}`;
+      showToast(err.message, "error");
+    }
+  }
+
+  async function handleAgentRagFolderNative(btn, statusTarget) {
+    const stEl = statusTarget || root.querySelector("#ag-rag-upload-status");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await importFolderToRagNative({
+        folderId: st.selectedRagId,
+        onStatus: (msg) => { if (stEl) stEl.textContent = msg; },
+      });
+      if (res?.ok && res.folder?.id) {
+        st.selectedRagId = Number(res.folder.id);
+        await refreshRagList();
+        persistAgentPrefs(true);
+        showToast(`Папка загружена в RAG (${res.filesIndexed || 0} файлов)`, "ok");
+      }
+    } catch (err) {
+      if (stEl) stEl.textContent = `Ошибка: ${err.message}`;
+      showToast(err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // Обработчики RAG в "Быстром контексте"
+  root.querySelector("#ag-quick-rag-new").onclick = () => createRagFolderDialog();
+  root.querySelector("#ag-quick-rag-files").onchange = async (ev) => {
+    await handleAgentRagFiles(ev.target.files);
+    ev.target.value = "";
+  };
+  root.querySelector("#ag-quick-rag-dir").onclick = (ev) => handleAgentRagFolderNative(ev.currentTarget);
+
+  // Обработчики RAG на подвкладке "Модель, Доверие, RAG и GitHub"
+  root.querySelector("#ag-rag-refresh").onclick = refreshRagList;
+  const doCreateCfgRag = async () => {
+    const inp = root.querySelector("#ag-rag-new-name");
+    const val = inp.value.trim();
+    if (!val) return;
+    inp.value = "";
+    await createRagFolderDialog(val);
+  };
+  root.querySelector("#ag-rag-create-btn").onclick = doCreateCfgRag;
+  root.querySelector("#ag-rag-new-name").onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); doCreateCfgRag(); }
+  };
+  root.querySelector("#ag-rag-del-btn").onclick = async () => {
+    if (!st.selectedRagId) return showToast("Выберите папку RAG для удаления", "error");
+    const folder = st.ragFolders.find((f) => Number(f.id) === Number(st.selectedRagId));
+    const ok = await confirmDialog({
+      title: "Удалить папку RAG?",
+      message: `Удалить папку «${folder?.name || `#${st.selectedRagId}`}» и все её фрагменты?`,
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
+    try {
+      await apiJson(`/api/ai/rag?id=${st.selectedRagId}`, { method: "DELETE" });
+      st.selectedRagId = 0;
+      await refreshRagList();
+      persistAgentPrefs(true);
+      showToast("Папка RAG удалена", "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  root.querySelector("#ag-rag-files-input").onchange = async (ev) => {
+    await handleAgentRagFiles(ev.target.files);
+    ev.target.value = "";
+  };
+  root.querySelector("#ag-rag-dir-btn").onclick = (ev) => handleAgentRagFolderNative(ev.currentTarget);
+
+  const elAgRagCard = root.querySelector("#ag-rag-card");
+  if (elAgRagCard && limits.rag !== false) {
+    elAgRagCard.ondragover = (ev) => { ev.preventDefault(); elAgRagCard.classList.add("drag-over"); };
+    elAgRagCard.ondragleave = () => elAgRagCard.classList.remove("drag-over");
+    elAgRagCard.ondrop = async (ev) => {
+      ev.preventDefault();
+      elAgRagCard.classList.remove("drag-over");
+      if (ev.dataTransfer?.files?.length) await handleAgentRagFiles(ev.dataTransfer.files);
+    };
+  }
+
+  const runAgRagSearch = async () => {
+    if (!st.selectedRagId) return showToast("Выберите папку RAG", "error");
+    const q = root.querySelector("#ag-rag-search-q").value.trim();
+    if (!q) return;
+    try {
+      const res = await apiJson("/api/ai/rag/search", {
+        method: "POST",
+        body: JSON.stringify({ folderId: st.selectedRagId, query: q, limit: 5 }),
+      });
+      const hits = res.hits || [];
+      const host = root.querySelector("#ag-rag-search-results");
+      host.innerHTML = hits.length
+        ? hits.map((h) => `<div class="card-sm" style="padding:5px 8px;"><div style="font-weight:600; font-size:10.5px;">${esc(h.path)}</div><div class="muted" style="font-size:10.5px;">${esc((h.text || "").slice(0, 120))}…</div></div>`).join("")
+        : `<div class="muted" style="font-size:11px;">Совпадений не найдено</div>`;
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  root.querySelector("#ag-rag-search-btn").onclick = runAgRagSearch;
+  root.querySelector("#ag-rag-search-q").onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); runAgRagSearch(); }
+  };
+
+  // ---- Переключатель источника в "Быстром контексте" ----
+  function updateContextSourceUi() {
+    root.querySelectorAll(".ctx-mode-tab[data-ctx-src]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-ctx-src") === st.contextSource);
+    });
+    const ragWrap = root.querySelector("#ag-quick-rag-wrap");
+    const ghWrap = root.querySelector("#ag-quick-gh-wrap");
+    if (ragWrap) ragWrap.hidden = st.contextSource !== "rag";
+    if (ghWrap) ghWrap.hidden = st.contextSource !== "github";
+  }
+
+  root.querySelectorAll(".ctx-mode-tab[data-ctx-src]").forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.getAttribute("data-ctx-src") === "github" ? "github" : "rag";
+      st.contextSource = next;
+      st.github.enabled = next === "github" && st.github.connected;
+      updateContextSourceUi();
+      renderGithubWidgets();
+      if (st.github.connected) {
+        apiJson("/api/github/connection", {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: st.github.enabled }),
+        }).catch(() => {});
+      }
+      persistAgentPrefs(true);
+    };
+  });
+
+  async function loadGithubBranches(owner, repo) {
+    if (!owner || !repo) {
+      st.github.branches = [];
+      return;
+    }
+    try {
+      const res = await apiJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);
+      st.github.branches = res.branches || [];
+      if (st.github.branches.length && !st.github.branches.some((b) => b.name === st.github.branch)) {
+        const repoObj = st.github.repos.find((r) => r.fullName === `${owner}/${repo}`);
+        st.github.branch = (repoObj?.defaultBranch && st.github.branches.some((b) => b.name === repoObj.defaultBranch))
+          ? repoObj.defaultBranch
+          : st.github.branches[0].name;
+      }
+    } catch {
+      st.github.branches = [];
+    }
+  }
+
+  async function saveGithubSelectionPatch(patch = {}) {
+    if (patch.owner !== undefined) st.github.owner = patch.owner;
+    if (patch.repo !== undefined) st.github.repo = patch.repo;
+    if (patch.branch !== undefined) st.github.branch = patch.branch;
+    if (patch.enabled !== undefined) st.github.enabled = Boolean(patch.enabled);
+    if (st.github.connected) {
+      await apiJson("/api/github/connection", {
+        method: "PATCH",
+        body: JSON.stringify({
+          selectedOwner: st.github.owner,
+          selectedRepo: st.github.repo,
+          selectedBranch: st.github.branch,
+          enabled: st.contextSource === "github" || st.github.enabled,
+        }),
+      }).catch(() => {});
+    }
+    await persistAgentPrefs(true);
+  }
+
+  async function connectGithubWithToken(token) {
+    const clean = String(token || "").trim();
+    if (!clean) {
+      showToast("Вставьте GitHub Personal Access Token", "error");
+      return false;
+    }
+    const res = await apiJson("/api/github/connection", {
+      method: "POST",
+      body: JSON.stringify({ token: clean }),
+    });
+    if (res?.connected) {
+      showToast(`GitHub подключён: @${res.account?.login || ""}`, "ok");
+      await loadRagAndGithub();
+      await persistAgentPrefs(true);
+      return true;
+    }
+    return false;
+  }
+
+  async function disconnectGithubAccount() {
+    const ok = await confirmDialog({
+      title: "Отключить GitHub?",
+      message: `Отвязать аккаунт @${st.github.login || "GitHub"} от приложения?`,
+      confirmLabel: "Отключить",
+    });
+    if (!ok) return;
+    await apiJson("/api/github/connection", { method: "DELETE" });
+    st.github.connected = false;
+    st.github.login = "";
+    st.github.repos = [];
+    st.github.branches = [];
+    st.github.owner = "";
+    st.github.repo = "";
+    st.github.branch = "main";
+    st.github.enabled = false;
+    renderGithubWidgets();
+    await persistAgentPrefs(true);
+    showToast("GitHub отключён", "info");
+  }
+
+  async function syncGithubBranchNow(statusEl) {
+    if (!st.github.owner || !st.github.repo) {
+      showToast("Выберите репозиторий и ветку GitHub", "error");
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Синхронизация ветки…";
+    try {
+      const res = await apiJson("/api/github/sync", {
+        method: "POST",
+        body: JSON.stringify({
+          owner: st.github.owner,
+          repo: st.github.repo,
+          branch: st.github.branch || "main",
+        }),
+      });
+      const msg = `✓ Синхронизировано файлов: ${res.fileCount || 0} (${st.github.owner}/${st.github.repo}@${st.github.branch})`;
+      if (statusEl) statusEl.textContent = msg;
+      showToast(msg, "ok");
+      refreshSandbox();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Ошибка: ${err.message}`;
+      showToast(err.message, "error");
+    }
+  }
+
+  function renderBranchOptionsHtml() {
+    const branches = st.github.branches || [];
+    const cur = st.github.branch || "main";
+    const hasCur = branches.some((b) => b.name === cur);
+    const list = hasCur ? branches : (cur ? [{ name: cur }, ...branches] : branches);
+    return list.map((b) => `<option value="${esc(b.name)}" ${b.name === cur ? "selected" : ""}>${esc(b.name)}</option>`).join("");
+  }
+
+  function bindGithubWidgetHandlers(container, ids) {
+    if (!container) return;
+    if (!st.github.connected) {
+      const btnConnect = container.querySelector(ids.connectBtn);
+      const inpToken = container.querySelector(ids.tokenInp);
+      const btnNewToken = container.querySelector(ids.newTokenBtn);
+      if (btnConnect && inpToken) {
+        const doConnect = async () => {
+          btnConnect.disabled = true;
+          try {
+            await connectGithubWithToken(inpToken.value);
+          } catch (err) {
+            showToast(err.message, "error");
+          } finally {
+            btnConnect.disabled = false;
+          }
+        };
+        btnConnect.onclick = doConnect;
+        inpToken.onkeydown = (ev) => {
+          if (ev.key === "Enter") { ev.preventDefault(); doConnect(); }
+        };
+      }
+      if (btnNewToken) {
+        btnNewToken.onclick = () => openExternalUrl("https://github.com/settings/tokens/new?scopes=repo,read:user&description=Nova+CRM+Agent");
+      }
+      return;
+    }
+
+    const chkEn = ids.enChk ? container.querySelector(ids.enChk) : null;
+    const selRepo = container.querySelector(ids.repoSel);
+    const selBranch = container.querySelector(ids.branchSel);
+    const btnBranches = container.querySelector(ids.branchesBtn);
+    const btnSync = container.querySelector(ids.syncBtn);
+    const btnDisconnect = ids.disconnectBtn ? container.querySelector(ids.disconnectBtn) : null;
+    const statusEl = container.querySelector(ids.statusEl);
+
+    if (chkEn) {
+      chkEn.onchange = async (ev) => {
+        const nextEn = Boolean(ev.target.checked);
+        st.github.enabled = nextEn;
+        st.contextSource = nextEn ? "github" : "rag";
+        updateContextSourceUi();
+        await saveGithubSelectionPatch({ enabled: nextEn });
+        renderGithubWidgets();
+      };
+    }
+    if (selRepo) {
+      selRepo.onchange = async (ev) => {
         const [o, r] = String(ev.target.value || "").split("/");
         st.github.owner = o || "";
         st.github.repo = r || "";
+        const repoObj = st.github.repos.find((x) => x.fullName === ev.target.value);
+        if (repoObj?.defaultBranch) st.github.branch = repoObj.defaultBranch;
+        if (o && r) await loadGithubBranches(o, r);
+        else st.github.branches = [];
+        await saveGithubSelectionPatch({ owner: st.github.owner, repo: st.github.repo, branch: st.github.branch });
+        renderGithubWidgets();
       };
-      box.querySelector("#ag-gh-branch").onchange = (ev) => { st.github.branch = ev.target.value.trim() || "main"; };
-    } catch {}
+    }
+    if (selBranch) {
+      selBranch.onchange = async (ev) => {
+        st.github.branch = ev.target.value || "main";
+        await saveGithubSelectionPatch({ branch: st.github.branch });
+        renderGithubWidgets();
+      };
+    }
+    if (btnBranches) {
+      btnBranches.onclick = async () => {
+        if (!st.github.owner || !st.github.repo) return;
+        await loadGithubBranches(st.github.owner, st.github.repo);
+        renderGithubWidgets();
+        showToast(`Веток: ${st.github.branches.length}`, "info");
+      };
+    }
+    if (btnSync) {
+      btnSync.onclick = () => syncGithubBranchNow(statusEl);
+    }
+    if (btnDisconnect) {
+      btnDisconnect.onclick = disconnectGithubAccount;
+    }
+  }
+
+  function renderGithubWidgets() {
+    const cfgBox = root.querySelector("#ag-gh-box");
+    const quickBox = root.querySelector("#ag-quick-gh-body");
+
+    if (!st.github.connected) {
+      if (cfgBox) {
+        cfgBox.innerHTML = `
+          <div class="muted mb-2" style="font-size:11.5px;">
+            Подключите GitHub прямо здесь (токен надёжно сохраняется локально или в профиле CRM):
+          </div>
+          <div class="row mb-2">
+            <input id="ag-gh-token-inp" type="password" class="input input-sm" style="flex:1" placeholder="ghp_… или github_pat_… (можно вставить ПКМ)" />
+            <button type="button" id="ag-gh-connect-btn" class="btn btn-sm btn-primary">Подключить</button>
+          </div>
+          <div class="row">
+            <button type="button" id="ag-gh-new-token-btn" class="btn btn-xs">🌐 Создать токен на GitHub</button>
+          </div>
+        `;
+        bindGithubWidgetHandlers(cfgBox, {
+          tokenInp: "#ag-gh-token-inp",
+          connectBtn: "#ag-gh-connect-btn",
+          newTokenBtn: "#ag-gh-new-token-btn",
+        });
+      }
+      if (quickBox) {
+        quickBox.innerHTML = `
+          <div class="muted mb-1" style="font-size:11px;">GitHub не подключён — вставьте PAT-токен:</div>
+          <div class="row mb-1">
+            <input id="ag-qgh-token-inp" type="password" class="input input-sm" style="flex:1" placeholder="ghp_… (ПКМ → Вставить)" />
+            <button type="button" id="ag-qgh-connect-btn" class="btn btn-xs btn-primary">OK</button>
+          </div>
+          <button type="button" id="ag-qgh-new-token-btn" class="btn btn-xs" style="width:100%;">🌐 Получить токен GitHub</button>
+        `;
+        bindGithubWidgetHandlers(quickBox, {
+          tokenInp: "#ag-qgh-token-inp",
+          connectBtn: "#ag-qgh-connect-btn",
+          newTokenBtn: "#ag-qgh-new-token-btn",
+        });
+      }
+      return;
+    }
+
+    const repoOptsHtml = `<option value="">— выберите репозиторий —</option>` +
+      st.github.repos.map((r) => `<option value="${esc(r.fullName)}" ${r.fullName === `${st.github.owner}/${st.github.repo}` ? "selected" : ""}>${esc(r.fullName)}</option>`).join("");
+    const branchOptsHtml = renderBranchOptionsHtml();
+
+    if (cfgBox) {
+      cfgBox.innerHTML = `
+        <div class="row-between mb-2">
+          <div class="row">
+            <span class="badge badge-emerald">✓ @${esc(st.github.login || "")}</span>
+            <label class="row" style="font-size:11.5px; cursor:pointer;">
+              <input id="ag-gh-en" type="checkbox" ${st.contextSource === "github" ? "checked" : ""} /> Использовать в чате
+            </label>
+          </div>
+          <button type="button" id="ag-gh-disconnect-btn" class="btn btn-xs btn-danger">Отключить</button>
+        </div>
+        <select id="ag-gh-repo" class="select select-sm mb-2">${repoOptsHtml}</select>
+        <div class="row mb-2">
+          <select id="ag-gh-branch" class="select select-sm" style="flex:1" ${st.github.owner && st.github.repo ? "" : "disabled"}>
+            ${branchOptsHtml}
+          </select>
+          <button type="button" id="ag-gh-branches-btn" class="btn btn-xs" title="Обновить ветки" ${st.github.owner && st.github.repo ? "" : "disabled"}>↻</button>
+          <button type="button" id="ag-gh-sync-btn" class="btn btn-xs btn-primary" ${st.github.owner && st.github.repo ? "" : "disabled"}>⬇ Синхр.</button>
+        </div>
+        <div id="ag-gh-sync-status" class="muted" style="font-size:11px;"></div>
+      `;
+      bindGithubWidgetHandlers(cfgBox, {
+        enChk: "#ag-gh-en",
+        repoSel: "#ag-gh-repo",
+        branchSel: "#ag-gh-branch",
+        branchesBtn: "#ag-gh-branches-btn",
+        syncBtn: "#ag-gh-sync-btn",
+        disconnectBtn: "#ag-gh-disconnect-btn",
+        statusEl: "#ag-gh-sync-status",
+      });
+    }
+
+    if (quickBox) {
+      quickBox.innerHTML = `
+        <div class="row-between mb-1">
+          <span class="badge badge-emerald">✓ @${esc(st.github.login || "")}</span>
+          <button type="button" id="ag-qgh-branches-btn" class="btn btn-xs" title="Обновить ветки" ${st.github.owner && st.github.repo ? "" : "disabled"}>↻</button>
+        </div>
+        <select id="ag-qgh-repo" class="select select-sm mb-1">${repoOptsHtml}</select>
+        <div class="row">
+          <select id="ag-qgh-branch" class="select select-sm" style="flex:1" ${st.github.owner && st.github.repo ? "" : "disabled"}>
+            ${branchOptsHtml}
+          </select>
+          <button type="button" id="ag-qgh-sync-btn" class="btn btn-xs btn-primary" title="Синхронизировать ветку" ${st.github.owner && st.github.repo ? "" : "disabled"}>⬇</button>
+        </div>
+        <div id="ag-qgh-sync-status" class="muted mt-1" style="font-size:10.5px;"></div>
+      `;
+      bindGithubWidgetHandlers(quickBox, {
+        repoSel: "#ag-qgh-repo",
+        branchSel: "#ag-qgh-branch",
+        branchesBtn: "#ag-qgh-branches-btn",
+        syncBtn: "#ag-qgh-sync-btn",
+        statusEl: "#ag-qgh-sync-status",
+      });
+    }
+  }
+
+  async function loadRagAndGithub() {
+    updateContextSourceUi();
+    await refreshRagList();
+    try {
+      const gh = await apiJson("/api/github/connection");
+      st.github.connected = Boolean(gh.connected);
+      st.github.oauthAvailable = Boolean(gh.oauthAvailable);
+      if (gh.connected) {
+        const acc = gh.account || gh.connection || {};
+        st.github.login = acc.login || "";
+        if (acc.selectedOwner) st.github.owner = acc.selectedOwner;
+        if (acc.selectedRepo) st.github.repo = acc.selectedRepo;
+        if (acc.selectedBranch) st.github.branch = acc.selectedBranch;
+        if (savedAg.contextSource === undefined && acc.enabled) {
+          st.contextSource = "github";
+          st.github.enabled = true;
+          updateContextSourceUi();
+        }
+        const reposRes = await apiJson("/api/github/repos").catch(() => ({ repos: [] }));
+        st.github.repos = reposRes.repos || [];
+        if (st.github.owner && st.github.repo) {
+          await loadGithubBranches(st.github.owner, st.github.repo);
+        }
+      } else {
+        st.github.login = "";
+        st.github.repos = [];
+        st.github.branches = [];
+      }
+    } catch {
+      /* ignore */
+    }
+    renderGithubWidgets();
   }
   root.querySelector("#ag-gh-refresh").onclick = loadRagAndGithub;
 
@@ -1992,6 +2634,7 @@ export function mountAgentTab(root, ctx) {
     if (st.subtab === "chat") {
       await refreshConvs({ background: Boolean(opts.background), syncActive: true });
       await refreshSandbox();
+      if (!opts.background) await refreshRagList();
     } else if (st.subtab === "sandbox") {
       await Promise.all([refreshSandbox(), refreshTranscripts()]);
     } else if (st.subtab === "subagents") {

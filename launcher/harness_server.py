@@ -25,6 +25,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +33,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -88,6 +90,154 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return int(round(float(value)))
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _split_rag_chunks(text: str, chunk_size: int = 1600, overlap: int = 160) -> List[str]:
+    clean = str(text or "").strip()
+    if not clean:
+        return []
+    chunks: List[str] = []
+    pos = 0
+    n = len(clean)
+    while pos < n:
+        end = min(pos + chunk_size, n)
+        if end < n:
+            nl = clean.rfind("\n", pos + int(chunk_size * 0.5), end)
+            if nl > pos:
+                end = nl
+        piece = clean[pos:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= n:
+            break
+        nxt = max(end - overlap, pos + 1)
+        pos = nxt
+    return chunks
+
+
+def _read_system_clipboard() -> str:
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+            user32.GetClipboardData.restype = ctypes.c_void_p
+            kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            if user32.OpenClipboard(None):
+                try:
+                    handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+                    if handle:
+                        ptr = kernel32.GlobalLock(handle)
+                        if ptr:
+                            try:
+                                return ctypes.wstring_at(ptr) or ""
+                            finally:
+                                kernel32.GlobalUnlock(handle)
+                finally:
+                    user32.CloseClipboard()
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=3.0)
+            if res.returncode == 0:
+                return res.stdout or ""
+        except Exception:
+            pass
+    else:
+        for cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"]):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+                if res.returncode == 0:
+                    return res.stdout or ""
+            except Exception:
+                continue
+    if sys.modules.get("tkinter") or os.environ.get("DISPLAY") or sys.platform.startswith("win"):
+        try:
+            import tkinter as tk  # type: ignore
+
+            r = tk.Tk()
+            r.withdraw()
+            try:
+                return str(r.clipboard_get() or "")
+            finally:
+                r.destroy()
+        except Exception:
+            pass
+    return ""
+
+
+def _write_system_clipboard(text: str) -> bool:
+    val = str(text or "")
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            raw = (val + "\0").encode("utf-16-le")
+            kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = ctypes.c_void_p
+            kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+            user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+            user32.SetClipboardData.restype = ctypes.c_void_p
+            h_mem = kernel32.GlobalAlloc(0x0042, len(raw))  # GHND = GMEM_MOVEABLE | GMEM_ZEROINIT
+            if h_mem:
+                ptr = kernel32.GlobalLock(h_mem)
+                if ptr:
+                    ctypes.memmove(ptr, raw, len(raw))
+                    kernel32.GlobalUnlock(h_mem)
+                    if user32.OpenClipboard(None):
+                        try:
+                            user32.EmptyClipboard()
+                            if user32.SetClipboardData(13, h_mem):
+                                return True
+                        finally:
+                            user32.CloseClipboard()
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(["pbcopy"], input=val, text=True, timeout=3.0)
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    else:
+        for cmd in (["wl-copy"], ["xclip", "-i", "-selection", "clipboard"], ["xsel", "-ib"]):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                res = subprocess.run(cmd, input=val, text=True, timeout=3.0)
+                if res.returncode == 0:
+                    return True
+            except Exception:
+                continue
+    if sys.modules.get("tkinter") or os.environ.get("DISPLAY") or sys.platform.startswith("win"):
+        try:
+            import tkinter as tk  # type: ignore
+
+            r = tk.Tk()
+            r.withdraw()
+            try:
+                r.clipboard_clear()
+                r.clipboard_append(val)
+                r.update()
+                return True
+            finally:
+                r.destroy()
+        except Exception:
+            pass
+    return False
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -950,6 +1100,12 @@ class HarnessServer:
         if path == "/api/app/pick-folder" and method == "POST":
             self._api_pick_folder(handler)
             return
+        if path == "/api/app/clipboard" and method in ("GET", "POST"):
+            self._api_app_clipboard(handler)
+            return
+        if path == "/api/app/open-external" and method == "POST":
+            self._api_app_open_external(handler)
+            return
         if path == "/api/app/extract-file" and method == "POST":
             self._api_extract_file(handler)
             return
@@ -993,7 +1149,10 @@ class HarnessServer:
             handler._send_json(401, {"error": "Сначала войдите в учётку CRM"})  # type: ignore[attr-defined]
             return
 
-        # ---- 2. Локальный Агент и Sandbox ----
+        # ---- 2. Локальный Агент, Sandbox и импорт папки RAG ----
+        if path == "/api/app/rag/import-folder" and method == "POST":
+            self._api_rag_import_folder(handler)
+            return
         if path == "/api/ai/agent" and method == "GET":
             handler._send_json(200, self.agent_health())  # type: ignore[attr-defined]
             return
@@ -1186,7 +1345,15 @@ class HarnessServer:
             return
         body = self._read_json(handler)
         if isinstance(body.get("harnessState"), dict):
-            self.settings.harness_state.update(body["harnessState"])
+            incoming_hs = body["harnessState"]
+            for k, v in incoming_hs.items():
+                if k == "agentSettings" and isinstance(v, dict):
+                    cur_ag = self.settings.harness_state.get("agentSettings")
+                    merged = dict(cur_ag) if isinstance(cur_ag, dict) else {}
+                    merged.update(v)
+                    self.settings.harness_state["agentSettings"] = merged
+                else:
+                    self.settings.harness_state[k] = v
         if isinstance(body.get("localModel"), dict):
             lm = body["localModel"]
             if "provider" in lm and lm["provider"] is not None:
@@ -1202,8 +1369,7 @@ class HarnessServer:
         self.save_settings()
         handler._send_json(200, {"ok": True, "harnessState": self.settings.harness_state})  # type: ignore[attr-defined]
 
-    def _api_pick_folder(self, handler: BaseHTTPRequestHandler) -> None:
-        self._read_json(handler)
+    def _pick_folder_dialog(self) -> str:
         chosen = ""
         has_pywebview = bool(sys.modules.get("webview") and getattr(sys.modules["webview"], "windows", None))
         if self._pick_folder_cb is not None:
@@ -1238,7 +1404,45 @@ class HarnessServer:
                 root.destroy()
             except Exception:
                 chosen = ""
+        return str(chosen or "").strip()
+
+    def _api_pick_folder(self, handler: BaseHTTPRequestHandler) -> None:
+        self._read_json(handler)
+        chosen = self._pick_folder_dialog()
         handler._send_json(200, {"ok": bool(chosen), "path": chosen})  # type: ignore[attr-defined]
+
+    def _api_app_clipboard(self, handler: BaseHTTPRequestHandler) -> None:
+        if handler.command.upper() == "GET":
+            txt = _read_system_clipboard()
+            handler._send_json(200, {"ok": True, "text": txt})  # type: ignore[attr-defined]
+            return
+        body = self._read_json(handler)
+        txt = str(body.get("text") or "")
+        ok = _write_system_clipboard(txt)
+        handler._send_json(200, {"ok": bool(ok)})  # type: ignore[attr-defined]
+
+    def _api_app_open_external(self, handler: BaseHTTPRequestHandler) -> None:
+        body = self._read_json(handler)
+        url = str(body.get("url") or "").strip()
+        if not url:
+            handler._send_json(400, {"error": "Не указан URL"})  # type: ignore[attr-defined]
+            return
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        crm_url, _ = self._crm_auth()
+        crm_host = (urllib.parse.urlparse(crm_url).hostname or "").lower() if crm_url else ""
+        allowed = parsed.scheme in ("http", "https") and (
+            host in ("github.com", "www.github.com")
+            or (crm_host and host == crm_host)
+        )
+        if not allowed:
+            handler._send_json(403, {"error": "Открытие разрешено только для CRM или github.com"})  # type: ignore[attr-defined]
+            return
+        try:
+            ok = bool(webbrowser.open(url))
+            handler._send_json(200, {"ok": ok})  # type: ignore[attr-defined]
+        except Exception as exc:
+            handler._send_json(500, {"error": str(exc)})  # type: ignore[attr-defined]
 
     def _api_extract_file(self, handler: BaseHTTPRequestHandler) -> None:
         body = self._read_json(handler)
@@ -1731,6 +1935,636 @@ class HarnessServer:
         handler._send_json(404, {"error": "Not found"})  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------------
+    # Локальное хранилище RAG + импорт папки ПК
+    # ------------------------------------------------------------------
+    def _load_local_rag_store(self) -> Dict[str, Any]:
+        p = self._local_store_path("rag_local.json")
+        if not p.is_file():
+            return {"nextId": 1, "folders": []}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8") or "{}")
+            if isinstance(data, dict) and isinstance(data.get("folders"), list):
+                return data
+        except Exception:
+            pass
+        return {"nextId": 1, "folders": []}
+
+    def _save_local_rag_store(self, data: Dict[str, Any]) -> None:
+        p = self._local_store_path("rag_local.json")
+        try:
+            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _rag_folder_public(folder: Mapping[str, Any]) -> Dict[str, Any]:
+        items = folder.get("items") if isinstance(folder.get("items"), list) else []
+        chunks_cnt = 0
+        chars_cnt = 0
+        for it in items:
+            if isinstance(it, Mapping) and isinstance(it.get("chunks"), list):
+                chunks_cnt += len(it["chunks"])
+                chars_cnt += sum(len(str(c or "")) for c in it["chunks"])
+        return {
+            "id": int(folder.get("id") or 0),
+            "name": str(folder.get("name") or "RAG"),
+            "filesCount": len(items),
+            "chunksCount": chunks_cnt,
+            "chars": chars_cnt,
+            "localFallback": True,
+            "createdAt": folder.get("createdAt") or "",
+        }
+
+    def _local_rag_create_folder(self, name: str) -> Dict[str, Any]:
+        store = self._load_local_rag_store()
+        fid = int(store.get("nextId") or 1)
+        store["nextId"] = fid + 1
+        folder = {
+            "id": fid,
+            "name": name.strip()[:120] or f"RAG #{fid}",
+            "items": [],
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        folders = list(store.get("folders") or [])
+        folders.insert(0, folder)
+        store["folders"] = folders
+        self._save_local_rag_store(store)
+        return self._rag_folder_public(folder)
+
+    def _local_rag_add_chunks(self, folder_id: int, items: List[Dict[str, Any]]) -> Tuple[int, Optional[Dict[str, Any]]]:
+        store = self._load_local_rag_store()
+        folders = list(store.get("folders") or [])
+        target = next((f for f in folders if int(f.get("id") or 0) == folder_id), None)
+        if target is None:
+            return 0, None
+        existing = list(target.get("items") or [])
+        by_path = {str(it.get("path") or ""): i for i, it in enumerate(existing) if isinstance(it, Mapping)}
+        added = 0
+        for it in items:
+            p = str(it.get("path") or "").strip()[:1000]
+            chs = [str(c) for c in (it.get("chunks") or []) if str(c).strip()]
+            if not p or not chs:
+                continue
+            added += len(chs)
+            entry = {"path": p, "chunks": chs}
+            if p in by_path:
+                existing[by_path[p]] = entry
+            else:
+                by_path[p] = len(existing)
+                existing.append(entry)
+        target["items"] = existing
+        store["folders"] = folders
+        self._save_local_rag_store(store)
+        return added, self._rag_folder_public(target)
+
+    def _local_rag_search(self, folder_id: int, query: str, limit: int = 8, *, full: bool = False) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        store = self._load_local_rag_store()
+        folder = next((f for f in (store.get("folders") or []) if int(f.get("id") or 0) == folder_id), None)
+        if folder is None:
+            return None, []
+        items = folder.get("items") if isinstance(folder.get("items"), list) else []
+        if full:
+            all_hits: List[Dict[str, Any]] = []
+            for it in items:
+                p = str(it.get("path") or "")
+                for ch in (it.get("chunks") or []):
+                    all_hits.append({"path": p, "text": str(ch), "score": 1.0})
+            return self._rag_folder_public(folder), all_hits
+
+        terms = [t for t in re.findall(r"[\wа-яА-ЯёЁ]{2,}", query.lower())]
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for it in items:
+            p = str(it.get("path") or "")
+            p_low = p.lower()
+            for ch in (it.get("chunks") or []):
+                txt = str(ch or "")
+                low = txt.lower()
+                score = 0.0
+                for term in terms:
+                    cnt = low.count(term)
+                    if cnt:
+                        score += min(cnt, 5) * 1.0
+                    if term in p_low:
+                        score += 2.0
+                if score > 0 or not terms:
+                    scored.append((score, {"path": p, "text": txt, "score": score}))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return self._rag_folder_public(folder), [h for _, h in scored[: max(1, limit)]]
+
+    def _local_rag_context_text(self, folder_id: int, query: str, *, full: bool = False, limit: int = 8, max_chars: int = 48_000) -> Tuple[str, Dict[str, Any]]:
+        folder_pub, hits = self._local_rag_search(folder_id, query, limit=max(1, limit), full=full)
+        if not folder_pub or not hits:
+            return "", {}
+        parts: List[str] = []
+        used = 0
+        included = 0
+        for h in hits:
+            block = f"### {h['path']}\n{h['text']}"
+            if used + len(block) > max_chars and parts:
+                break
+            parts.append(block)
+            used += len(block) + 2
+            included += 1
+        meta = {
+            "folderName": folder_pub["name"],
+            "hits": included,
+            "totalChunks": folder_pub["chunksCount"],
+            "ragFull": bool(full),
+            "truncated": included < len(hits),
+        }
+        return "\n\n".join(parts), meta
+
+    def _handle_local_rag_api(self, handler: BaseHTTPRequestHandler, method: str, path: str, query: str, raw_body: bytes) -> None:
+        body: Dict[str, Any] = {}
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8") or "{}")
+                if isinstance(parsed, dict):
+                    body = parsed
+            except json.JSONDecodeError:
+                pass
+
+        if path == "/api/ai/rag" and method == "GET":
+            store = self._load_local_rag_store()
+            folders = [self._rag_folder_public(f) for f in (store.get("folders") or []) if isinstance(f, Mapping)]
+            handler._send_json(200, {"ok": True, "localFallback": True, "folders": folders})  # type: ignore[attr-defined]
+            return
+        if path == "/api/ai/rag" and method == "POST":
+            name = str(body.get("name") or "").strip()[:120]
+            if not name:
+                handler._send_json(400, {"error": "Укажите имя папки"})  # type: ignore[attr-defined]
+                return
+            folder = self._local_rag_create_folder(name)
+            handler._send_json(200, {"ok": True, "localFallback": True, "folder": folder})  # type: ignore[attr-defined]
+            return
+        if path == "/api/ai/rag" and method == "DELETE":
+            qs = urllib.parse.parse_qs(query)
+            fid = _safe_int((qs.get("id") or [""])[0])
+            if fid <= 0:
+                handler._send_json(400, {"error": "Не указана папка"})  # type: ignore[attr-defined]
+                return
+            store = self._load_local_rag_store()
+            folders = list(store.get("folders") or [])
+            next_folders = [f for f in folders if int(f.get("id") or 0) != fid]
+            if len(next_folders) == len(folders):
+                handler._send_json(404, {"error": "Папка не найдена"})  # type: ignore[attr-defined]
+                return
+            store["folders"] = next_folders
+            self._save_local_rag_store(store)
+            handler._send_json(200, {"ok": True, "localFallback": True})  # type: ignore[attr-defined]
+            return
+        if path == "/api/ai/rag/chunks" and method == "POST":
+            fid = _safe_int(body.get("folderId"))
+            items = body.get("items") if isinstance(body.get("items"), list) else []
+            if fid <= 0 or not items:
+                handler._send_json(400, {"error": "Укажите папку и фрагменты"})  # type: ignore[attr-defined]
+                return
+            added, updated = self._local_rag_add_chunks(fid, [x for x in items if isinstance(x, dict)])
+            if updated is None:
+                handler._send_json(404, {"error": "Папка не найдена"})  # type: ignore[attr-defined]
+                return
+            handler._send_json(200, {"ok": True, "localFallback": True, "added": added, "folder": updated})  # type: ignore[attr-defined]
+            return
+        if path == "/api/ai/rag/search" and method == "POST":
+            fid = _safe_int(body.get("folderId"))
+            q = str(body.get("query") or "")
+            lim = max(1, min(_safe_int(body.get("limit"), 6), 30))
+            folder_pub, hits = self._local_rag_search(fid, q, limit=lim)
+            if folder_pub is None:
+                handler._send_json(404, {"error": "Папка не найдена"})  # type: ignore[attr-defined]
+                return
+            handler._send_json(200, {"ok": True, "localFallback": True, "hits": hits, "folder": folder_pub})  # type: ignore[attr-defined]
+            return
+        handler._send_json(404, {"error": "Not found"})  # type: ignore[attr-defined]
+
+    def _api_rag_import_folder(self, handler: BaseHTTPRequestHandler) -> None:
+        body = self._read_json(handler)
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_path:
+            raw_path = self._pick_folder_dialog()
+            if not raw_path:
+                handler._send_json(200, {"ok": False, "cancelled": True, "message": "Выбор папки отменён"})  # type: ignore[attr-defined]
+                return
+
+        root_dir = Path(raw_path).expanduser().resolve(strict=False)
+        if not root_dir.is_dir():
+            handler._send_json(400, {"error": f"Папка не найдена: {raw_path}"})  # type: ignore[attr-defined]
+            return
+
+        skip_dirs = {".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv", ".cache", "target", ".idea", ".vscode"}
+        items: List[Dict[str, Any]] = []
+        skipped = 0
+        max_files = 2000
+        max_file_bytes = 2_500_000
+
+        for cur, dnames, fnames in os.walk(root_dir, followlinks=False):
+            dnames[:] = sorted(d for d in dnames if d not in skip_dirs and not d.startswith(".tmp"))
+            for fn in sorted(fnames):
+                if fn.startswith(".tmp") or fn == ".DS_Store":
+                    continue
+                if len(items) >= max_files:
+                    skipped += 1
+                    continue
+                fp = Path(cur) / fn
+                try:
+                    st_stat = fp.stat()
+                    if st_stat.st_size == 0 or st_stat.st_size > max_file_bytes:
+                        skipped += 1
+                        continue
+                    raw_bytes = fp.read_bytes()
+                    rel = fp.relative_to(root_dir).as_posix()
+                    ext = file_extract.extract_attachment(rel, raw_bytes)
+                    if ext.get("kind") == "text" and str(ext.get("text") or "").strip():
+                        chs = _split_rag_chunks(str(ext["text"]))
+                        if chs:
+                            items.append({"path": rel[:1000], "chunks": chs})
+                        else:
+                            skipped += 1
+                    else:
+                        skipped += 1
+                except Exception:
+                    skipped += 1
+
+        if not items:
+            handler._send_json(400, {"error": f"В папке «{root_dir.name}» не найдено текстовых документов для RAG"})  # type: ignore[attr-defined]
+            return
+
+        crm_url, crm_token = self._crm_auth()
+        folder_id = _safe_int(body.get("folderId"), 0)
+        folder_name = str(body.get("folderName") or root_dir.name or "Папка ПК").strip()[:120]
+        if skipped > 0 and not body.get("folderName"):
+            folder_name = f"{folder_name} (+{skipped} проп.)"[:120]
+
+        use_local_rag = False
+        folder_obj: Optional[Dict[str, Any]] = None
+
+        if folder_id <= 0:
+            try:
+                with crm_client.open_crm_stream(
+                    "POST",
+                    crm_url,
+                    "/api/ai/rag",
+                    bearer_token=crm_token,
+                    body=json.dumps({"name": folder_name}, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    timeout=20.0,
+                ) as resp:
+                    cr = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+                    folder_obj = cr.get("folder") if isinstance(cr, dict) else None
+                    folder_id = _safe_int((folder_obj or {}).get("id"), 0)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    use_local_rag = True
+                else:
+                    raw_err = exc.read()
+                    handler._send_bytes(int(exc.code), "application/json; charset=utf-8", raw_err)  # type: ignore[attr-defined]
+                    return
+            except Exception:
+                use_local_rag = True
+
+        if folder_id <= 0:
+            use_local_rag = True
+            folder_obj = self._local_rag_create_folder(folder_name)
+            folder_id = int(folder_obj["id"])
+
+        total_added = 0
+        batch: List[Dict[str, Any]] = []
+        batch_chars = 0
+
+        def flush_batch() -> None:
+            nonlocal batch, batch_chars, total_added, folder_obj, use_local_rag
+            if not batch:
+                return
+            if use_local_rag:
+                added_cnt, updated_f = self._local_rag_add_chunks(folder_id, batch)
+                total_added += added_cnt
+                if updated_f:
+                    folder_obj = updated_f
+            else:
+                try:
+                    with crm_client.open_crm_stream(
+                        "POST",
+                        crm_url,
+                        "/api/ai/rag/chunks",
+                        bearer_token=crm_token,
+                        body=json.dumps({"folderId": folder_id, "items": batch}, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        timeout=60.0,
+                    ) as resp:
+                        res_j = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+                        total_added += _safe_int(res_j.get("added"), 0)
+                        if isinstance(res_j.get("folder"), dict):
+                            folder_obj = res_j["folder"]
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        use_local_rag = True
+                        if folder_obj is None:
+                            folder_obj = self._local_rag_create_folder(folder_name)
+                        added_cnt, updated_f = self._local_rag_add_chunks(int(folder_obj["id"]), batch)
+                        total_added += added_cnt
+                        if updated_f:
+                            folder_obj = updated_f
+                    else:
+                        raise RuntimeError(exc.read().decode("utf-8", "replace") or f"HTTP {exc.code}")
+            batch = []
+            batch_chars = 0
+
+        try:
+            for it in items:
+                ch_chars = sum(len(c) for c in it["chunks"])
+                if batch and (len(batch) >= 80 or batch_chars + ch_chars > 2_000_000):
+                    flush_batch()
+                batch.append(it)
+                batch_chars += ch_chars
+            flush_batch()
+        except Exception as exc:
+            handler._send_json(502, {"error": f"Ошибка загрузки фрагментов RAG: {exc}"})  # type: ignore[attr-defined]
+            return
+
+        handler._send_json(  # type: ignore[attr-defined]
+            200,
+            {
+                "ok": True,
+                "localFallback": use_local_rag,
+                "folder": folder_obj or {"id": folder_id, "name": folder_name},
+                "filesIndexed": len(items),
+                "addedChunks": total_added,
+                "skipped": skipped,
+                "path": str(root_dir),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Локальный fallback GitHub-подключения (при 404 на старой CRM)
+    # ------------------------------------------------------------------
+    def _load_local_github_store(self) -> Optional[Dict[str, Any]]:
+        p = self._local_store_path("github_local.json")
+        if not p.is_file():
+            return None
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8") or "{}")
+            if not isinstance(raw, dict) or not raw.get("login"):
+                return None
+            tok = settings_mod._unprotect_secret(str(raw.get("tokenEnc") or raw.get("token") or ""))
+            if not tok:
+                return None
+            return {**raw, "token": tok}
+        except Exception:
+            return None
+
+    def _save_local_github_store(self, data: Optional[Mapping[str, Any]]) -> None:
+        p = self._local_store_path("github_local.json")
+        if data is None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        tok = str(data.get("token") or "")
+        stored = {k: v for k, v in data.items() if k != "token"}
+        stored["tokenEnc"] = settings_mod._protect_secret(tok)
+        stored["tokenHint"] = settings_mod.mask_secret(tok)
+        try:
+            p.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _github_public_view(conn: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not conn:
+            return None
+        return {
+            "id": int(conn.get("id") or 1),
+            "userId": int(conn.get("userId") or 0),
+            "githubUserId": int(conn.get("githubUserId") or 0),
+            "login": str(conn.get("login") or ""),
+            "name": str(conn.get("name") or conn.get("login") or ""),
+            "email": str(conn.get("email") or ""),
+            "avatarUrl": str(conn.get("avatarUrl") or ""),
+            "tokenHint": str(conn.get("tokenHint") or settings_mod.mask_secret(str(conn.get("token") or ""))),
+            "scopes": str(conn.get("scopes") or ""),
+            "selectedOwner": str(conn.get("selectedOwner") or ""),
+            "selectedRepo": str(conn.get("selectedRepo") or ""),
+            "selectedBranch": str(conn.get("selectedBranch") or "main"),
+            "enabled": bool(conn.get("enabled", True)),
+            "localFallback": True,
+        }
+
+    @staticmethod
+    def _gh_api_get(path: str, token: str, timeout: float = 15.0) -> Tuple[Any, Dict[str, str]]:
+        req = urllib.request.Request(
+            f"https://api.github.com{path}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "Nova-CRM-Harness",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return json.loads(raw or "null"), hdrs
+
+    def _handle_local_github_api(self, handler: BaseHTTPRequestHandler, method: str, path: str, query: str, raw_body: bytes) -> None:
+        body: Dict[str, Any] = {}
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8") or "{}")
+                if isinstance(parsed, dict):
+                    body = parsed
+            except json.JSONDecodeError:
+                pass
+
+        if path == "/api/github/connection":
+            if method == "GET":
+                conn = self._load_local_github_store()
+                pub = self._github_public_view(conn)
+                handler._send_json(200, {"connected": bool(pub), "account": pub, "oauthAvailable": False, "localFallback": True})  # type: ignore[attr-defined]
+                return
+            if method == "POST":
+                token = str(body.get("token") or "").strip()
+                if not token:
+                    handler._send_json(400, {"error": "Укажите персональный токен GitHub (Personal Access Token)"})  # type: ignore[attr-defined]
+                    return
+                try:
+                    prof, hdrs = self._gh_api_get("/user", token)
+                    repos_raw, _ = self._gh_api_get("/user/repos?per_page=80&sort=updated", token)
+                except urllib.error.HTTPError as exc:
+                    msg = f"GitHub ответил HTTP {exc.code}"
+                    try:
+                        err_j = json.loads(exc.read().decode("utf-8", "replace") or "{}")
+                        if err_j.get("message"):
+                            msg = str(err_j["message"])
+                    except Exception:
+                        pass
+                    handler._send_json(int(exc.code) if exc.code in (400, 401, 403, 404) else 502, {"error": msg})  # type: ignore[attr-defined]
+                    return
+                except Exception as exc:
+                    handler._send_json(502, {"error": f"Не удалось подключиться к GitHub: {exc}"})  # type: ignore[attr-defined]
+                    return
+
+                repos = [
+                    {
+                        "id": int(r.get("id") or 0),
+                        "owner": str((r.get("owner") or {}).get("login") or ""),
+                        "name": str(r.get("name") or ""),
+                        "fullName": str(r.get("full_name") or ""),
+                        "private": bool(r.get("private")),
+                        "defaultBranch": str(r.get("default_branch") or "main"),
+                        "description": str(r.get("description") or ""),
+                        "language": str(r.get("language") or ""),
+                        "htmlUrl": str(r.get("html_url") or ""),
+                        "updatedAt": str(r.get("updated_at") or ""),
+                    }
+                    for r in (repos_raw if isinstance(repos_raw, list) else [])
+                    if isinstance(r, Mapping)
+                ]
+                conn = {
+                    "id": 1,
+                    "userId": (crm_client.profile_user(self.settings.crm_profile) or {}).get("id") or 0,
+                    "githubUserId": int((prof or {}).get("id") or 0),
+                    "login": str((prof or {}).get("login") or ""),
+                    "name": str((prof or {}).get("name") or (prof or {}).get("login") or ""),
+                    "email": str((prof or {}).get("email") or ""),
+                    "avatarUrl": str((prof or {}).get("avatar_url") or ""),
+                    "token": token,
+                    "scopes": hdrs.get("x-oauth-scopes", ""),
+                    "selectedOwner": str(body.get("selectedOwner") or ""),
+                    "selectedRepo": str(body.get("selectedRepo") or ""),
+                    "selectedBranch": str(body.get("selectedBranch") or "main"),
+                    "enabled": True,
+                }
+                self._save_local_github_store(conn)
+                handler._send_json(200, {"connected": True, "account": self._github_public_view(conn), "repos": repos, "oauthAvailable": False, "localFallback": True})  # type: ignore[attr-defined]
+                return
+            if method == "PATCH":
+                conn = self._load_local_github_store()
+                if not conn:
+                    handler._send_json(404, {"error": "GitHub-аккаунт не привязан"})  # type: ignore[attr-defined]
+                    return
+                for fld in ("selectedOwner", "selectedRepo", "selectedBranch"):
+                    if fld in body and body[fld] is not None:
+                        conn[fld] = str(body[fld]).strip()
+                if "enabled" in body:
+                    conn["enabled"] = bool(body["enabled"])
+                self._save_local_github_store(conn)
+                handler._send_json(200, {"connected": True, "account": self._github_public_view(conn), "oauthAvailable": False, "localFallback": True})  # type: ignore[attr-defined]
+                return
+            if method == "DELETE":
+                self._save_local_github_store(None)
+                handler._send_json(200, {"connected": False, "account": None, "oauthAvailable": False, "localFallback": True})  # type: ignore[attr-defined]
+                return
+
+        conn = self._load_local_github_store()
+        if not conn:
+            handler._send_json(404, {"error": "GitHub-аккаунт не привязан"})  # type: ignore[attr-defined]
+            return
+
+        if path == "/api/github/repos" and method == "GET":
+            try:
+                repos_raw, _ = self._gh_api_get("/user/repos?per_page=100&sort=updated", conn["token"])
+                qs = urllib.parse.parse_qs(query)
+                q_str = (qs.get("q") or [""])[0].strip().lower()
+                repos = [
+                    {
+                        "id": int(r.get("id") or 0),
+                        "owner": str((r.get("owner") or {}).get("login") or ""),
+                        "name": str(r.get("name") or ""),
+                        "fullName": str(r.get("full_name") or ""),
+                        "private": bool(r.get("private")),
+                        "defaultBranch": str(r.get("default_branch") or "main"),
+                        "description": str(r.get("description") or ""),
+                        "language": str(r.get("language") or ""),
+                        "htmlUrl": str(r.get("html_url") or ""),
+                        "updatedAt": str(r.get("updated_at") or ""),
+                    }
+                    for r in (repos_raw if isinstance(repos_raw, list) else [])
+                    if isinstance(r, Mapping) and (not q_str or q_str in str(r.get("full_name") or "").lower())
+                ]
+                handler._send_json(200, {"repos": repos, "localFallback": True})  # type: ignore[attr-defined]
+            except Exception as exc:
+                handler._send_json(502, {"error": f"Не удалось загрузить репозитории GitHub: {exc}"})  # type: ignore[attr-defined]
+            return
+
+        m_br = re.fullmatch(r"/api/github/repos/([^/]+)/([^/]+)/branches", path)
+        if m_br and method == "GET":
+            owner = urllib.parse.unquote(m_br.group(1))
+            repo = urllib.parse.unquote(m_br.group(2))
+            try:
+                br_raw, _ = self._gh_api_get(f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/branches?per_page=100", conn["token"])
+                branches = [
+                    {
+                        "name": str(b.get("name") or ""),
+                        "protected": bool(b.get("protected")),
+                        "sha": str((b.get("commit") or {}).get("sha") or ""),
+                    }
+                    for b in (br_raw if isinstance(br_raw, list) else [])
+                    if isinstance(b, Mapping) and b.get("name")
+                ]
+                handler._send_json(200, {"branches": branches, "localFallback": True})  # type: ignore[attr-defined]
+            except Exception as exc:
+                handler._send_json(502, {"error": f"Не удалось загрузить ветки: {exc}"})  # type: ignore[attr-defined]
+            return
+
+        if path == "/api/github/sync" and method == "POST":
+            owner = str(body.get("owner") or conn.get("selectedOwner") or "").strip()
+            repo = str(body.get("repo") or conn.get("selectedRepo") or "").strip()
+            branch = str(body.get("branch") or conn.get("selectedBranch") or "main").strip()
+            if not owner or not repo:
+                handler._send_json(400, {"error": "Выберите репозиторий GitHub"})  # type: ignore[attr-defined]
+                return
+            sandbox_synced = False
+            sandbox_path = ""
+            file_count = 0
+            try:
+                tree_raw, _ = self._gh_api_get(f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/git/trees/{urllib.parse.quote(branch)}?recursive=1", conn["token"])
+                if isinstance(tree_raw, Mapping) and isinstance(tree_raw.get("tree"), list):
+                    file_count = sum(1 for item in tree_raw["tree"] if isinstance(item, Mapping) and item.get("type") == "blob")
+            except Exception:
+                pass
+            if self.agent_health().get("available"):
+                hdrs = {"Authorization": f"Bearer {self._agent_http_token}"} if self._agent_http_token else {}
+                st, data = _http_json_local(
+                    "POST",
+                    f"http://127.0.0.1:{self._agent_port}/github/sync",
+                    headers=hdrs,
+                    body={
+                        "userId": conn.get("userId") or 0,
+                        "login": conn.get("login") or "",
+                        "name": conn.get("name") or "",
+                        "email": conn.get("email") or "",
+                        "token": conn.get("token") or "",
+                        "owner": owner,
+                        "repo": repo,
+                        "branch": branch,
+                    },
+                    timeout=30.0,
+                )
+                if st == 200 and isinstance(data, dict):
+                    sandbox_synced = bool(data.get("ok"))
+                    sandbox_path = str(data.get("workspaceDir") or "")
+            handler._send_json(  # type: ignore[attr-defined]
+                200,
+                {
+                    "ok": True,
+                    "owner": owner,
+                    "repo": repo,
+                    "branch": branch,
+                    "fileCount": file_count,
+                    "sandboxSynced": sandbox_synced,
+                    "sandboxPath": sandbox_path,
+                    "localFallback": True,
+                },
+            )
+            return
+
+        handler._send_json(404, {"error": "Not found"})  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------------------
     # Локальные названия чатов модели (overlay при отсутствии PATCH в CRM)
     # ------------------------------------------------------------------
     def _chat_title_key(self, chat_id: int) -> str:
@@ -1902,6 +2736,12 @@ class HarnessServer:
                 if req_path == "/api/agent/transcripts" or req_path.startswith("/api/agent/transcripts/"):
                     self._handle_local_transcripts_api(handler, method, req_path, parsed_rel.query, raw_body)
                     return
+                if req_path == "/api/ai/rag" or req_path.startswith("/api/ai/rag/"):
+                    self._handle_local_rag_api(handler, method, req_path, parsed_rel.query, raw_body)
+                    return
+                if req_path.startswith("/api/github/"):
+                    self._handle_local_github_api(handler, method, req_path, parsed_rel.query, raw_body)
+                    return
                 handler._send_json(  # type: ignore[attr-defined]
                     404,
                     {
@@ -2057,12 +2897,25 @@ class HarnessServer:
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 405):
                 # Совместимость со старым сервером CRM (без /api/launcher/chat)
+                p_obj = body.get("params") if isinstance(body.get("params"), dict) else {}
+                rag_fid = _safe_int(body.get("ragFolderId"), 0)
+                rag_q = str(body.get("ragQuery") or "")
+                loc_rag_txt = ""
+                loc_rag_hits = 0
+                if rag_fid > 0:
+                    loc_rag_txt, loc_meta = self._local_rag_context_text(
+                        rag_fid,
+                        rag_q,
+                        full=bool(p_obj.get("ragFull")),
+                        limit=max(1, _safe_int(p_obj.get("ragChunks"), 8)),
+                    )
+                    loc_rag_hits = _safe_int(loc_meta.get("hits"), 0)
                 prep = {
                     "chat": {"id": int(body.get("chatId") or 0)},
-                    "params": body.get("params") if isinstance(body.get("params"), dict) else {},
-                    "ragContext": "",
-                    "ragHits": 0,
-                    "ragFull": None,
+                    "params": p_obj,
+                    "ragContext": loc_rag_txt,
+                    "ragHits": loc_rag_hits,
+                    "ragFull": p_obj.get("ragFull"),
                 }
             else:
                 handler._send_bytes(int(exc.code), "application/json; charset=utf-8", exc.read())  # type: ignore[attr-defined]
@@ -2311,6 +3164,7 @@ class HarnessServer:
     def _fallback_prepare_agent(self, body: Mapping[str, Any]) -> Dict[str, Any]:
         """Совместимая сборка payload для agent.py, если сервер CRM ещё без /api/launcher/agent/prepare."""
         req_s = body.get("settings") if isinstance(body.get("settings"), Mapping) else {}
+        req_p = body.get("params") if isinstance(body.get("params"), Mapping) else {}
         saved = self._crm_get_json_quiet("/api/ai/settings").get("settings") or {}
         base_url = _normalize_ai_base(
             str(req_s.get("baseUrl") or saved.get("baseUrl") or self.settings.resolved_base_url())
@@ -2322,8 +3176,10 @@ class HarnessServer:
 
         agent_role = str(body.get("agentRole") or "agent")
         trust_level = str(body.get("trustLevel") or "verified")
-        max_steps = _safe_int(body.get("maxSteps"), 60) or 60
+        raw_steps = body.get("maxSteps")
+        max_steps = 60 if raw_steps is None else max(0, _safe_int(raw_steps, 60))
         sandbox_project = str(body.get("sandboxProject") or "").strip()
+        system_prompt = str(body.get("systemPrompt") or req_s.get("systemPrompt") or "").strip()
         messages = [dict(m) for m in (body.get("messages") or []) if isinstance(m, Mapping)]
 
         sub_data = self._crm_get_json_quiet("/api/agent/subagents")
@@ -2341,24 +3197,52 @@ class HarnessServer:
                     subagent_spec = dict(s)
                     break
 
+        temp_val = req_p.get("temperature") if "temperature" in req_p else req_s.get("temperature")
+        reasoning_val = str(req_p.get("reasoning") or req_s.get("reasoning") or self.settings.reasoning or "default")
+        params_out: Dict[str, Any] = {
+            "temperature": temp_val,
+            "topP": req_p.get("topP") if "topP" in req_p else req_s.get("topP"),
+            "maxTokens": req_p.get("maxTokens") if "maxTokens" in req_p else req_s.get("maxTokens"),
+            "reasoning": reasoning_val,
+        }
+
+        context_obj: Dict[str, Any] = {
+            "today": time.strftime("%Y-%m-%d"),
+        }
+        rag_fid = _safe_int(body.get("ragFolderId"), 0)
+        if rag_fid > 0:
+            last_user = ""
+            for m in reversed(messages):
+                if m.get("role") == "user":
+                    last_user = str(m.get("content") or "")
+                    break
+            rag_txt, rag_meta = self._local_rag_context_text(
+                rag_fid,
+                last_user,
+                full=bool(body.get("ragFull")),
+                limit=max(1, _safe_int(body.get("ragChunks"), 8)),
+            )
+            if rag_txt:
+                context_obj["ragContext"] = rag_txt
+                context_obj["ragMeta"] = rag_meta
+
         payload: Dict[str, Any] = {
             "messages": messages,
+            "params": params_out,
             "settings": {
                 "baseUrl": base_url,
                 "apiKey": api_key,
                 "model": model,
-                "temperature": req_s.get("temperature"),
-                "topP": req_s.get("topP"),
-                "maxTokens": req_s.get("maxTokens"),
-                "reasoning": req_s.get("reasoning") or self.settings.reasoning or "default",
-                "systemPrompt": req_s.get("systemPrompt") or "",
             },
             "agentRole": agent_role,
             "trustLevel": trust_level,
             "maxSteps": max_steps,
+            "unlimited": max_steps == 0,
             "sandboxProject": sandbox_project,
             "routingMode": routing_mode,
+            "subagentRoutingMode": routing_mode,
             "subagents": subagents_list,
+            "context": context_obj,
             "overseer": {
                 "enabled": bool(overseer_raw.get("enabled", False)),
                 "mode": str(overseer_raw.get("mode") or "strict"),
@@ -2369,8 +3253,24 @@ class HarnessServer:
                 "apiKey": str(overseer_raw.get("apiKey") or ""),
             },
         }
+        if system_prompt:
+            payload["systemPrompt"] = system_prompt
         if subagent_spec is not None:
             payload["subagent"] = subagent_spec
+
+        if body.get("githubEnabled"):
+            gh_local = self._load_local_github_store()
+            if gh_local:
+                payload["github"] = {
+                    "userId": gh_local.get("userId") or 0,
+                    "login": gh_local.get("login") or "",
+                    "name": gh_local.get("name") or "",
+                    "email": gh_local.get("email") or "",
+                    "token": gh_local.get("token") or "",
+                    "owner": str(body.get("githubOwner") or gh_local.get("selectedOwner") or ""),
+                    "repo": str(body.get("githubRepo") or gh_local.get("selectedRepo") or ""),
+                    "branch": str(body.get("githubBranch") or gh_local.get("selectedBranch") or "main"),
+                }
 
         return {
             "ok": True,
@@ -2431,6 +3331,41 @@ class HarnessServer:
             return
 
         full_payload = prep.get("payload") if isinstance(prep.get("payload"), dict) else {}
+        # Если в БД CRM нет выбранной RAG-папки или GitHub (например, загружены в локальный fallback) — дополняем перед запуском
+        rag_fid_req = _safe_int(body.get("ragFolderId"), 0)
+        if rag_fid_req > 0:
+            ctx_map = full_payload.get("context") if isinstance(full_payload.get("context"), dict) else {}
+            if not ctx_map.get("ragContext"):
+                last_u = ""
+                for m in reversed(full_payload.get("messages") or body.get("messages") or []):
+                    if isinstance(m, Mapping) and m.get("role") == "user":
+                        last_u = str(m.get("content") or "")
+                        break
+                l_rag, l_meta = self._local_rag_context_text(
+                    rag_fid_req,
+                    last_u,
+                    full=bool(body.get("ragFull")),
+                    limit=max(1, _safe_int(body.get("ragChunks"), 8)),
+                )
+                if l_rag:
+                    ctx_map = dict(ctx_map)
+                    ctx_map["ragContext"] = l_rag
+                    ctx_map["ragMeta"] = l_meta
+                    full_payload["context"] = ctx_map
+        if body.get("githubEnabled") and not full_payload.get("github"):
+            gh_loc = self._load_local_github_store()
+            if gh_loc and (body.get("githubOwner") or gh_loc.get("selectedOwner")) and (body.get("githubRepo") or gh_loc.get("selectedRepo")):
+                full_payload["github"] = {
+                    "userId": gh_loc.get("userId") or 0,
+                    "login": gh_loc.get("login") or "",
+                    "name": gh_loc.get("name") or "",
+                    "email": gh_loc.get("email") or "",
+                    "token": gh_loc.get("token") or "",
+                    "owner": str(body.get("githubOwner") or gh_loc.get("selectedOwner") or ""),
+                    "repo": str(body.get("githubRepo") or gh_loc.get("selectedRepo") or ""),
+                    "branch": str(body.get("githubBranch") or gh_loc.get("selectedBranch") or "main"),
+                }
+
         meta = prep.get("meta") if isinstance(prep.get("meta"), dict) else {}
         model_name = str(meta.get("model") or "")
         prompt_est = _safe_int(meta.get("promptEst"), 0)
