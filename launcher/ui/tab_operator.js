@@ -3,6 +3,7 @@ import {
   confirmDialog,
   esc,
   formatDateTime,
+  openImageModal,
   promptDialog,
   renderMarkdown,
   showToast,
@@ -407,7 +408,12 @@ export function mountOperatorTab(root, ctx) {
       </div>
       <div class="card-sm mb-2">${esc(task.prompt)}</div>
       ${task.result ? `<div class="alert-box alert-ok mb-2">${esc(task.result)}</div>` : ""}
-      ${latestScreen ? `<div class="mb-2"><img src="${esc(latestScreen)}" class="screen-preview" alt="Последний скриншот" /></div>` : ""}
+      ${latestScreen ? `
+        <div class="mb-2">
+          <div class="muted" style="font-size:11px; margin-bottom:4px;">🖼 Активный скриншот экрана в сеансе Оператора (нажмите, чтобы открыть крупнее):</div>
+          <img id="op-td-latest-screen" src="${esc(latestScreen)}" class="screen-preview" style="cursor:zoom-in;" alt="Последний скриншот" />
+        </div>
+      ` : ""}
       ${task.status === "awaiting_approval" ? `
         <div class="approval-card mb-2">
           <b>Оператор ждёт подтверждения действия</b>
@@ -439,6 +445,15 @@ export function mountOperatorTab(root, ctx) {
     `;
 
     const bind = (id, fn) => { const el = card.querySelector(id); if (el) el.onclick = fn; };
+    bind("#op-td-latest-screen", () => {
+      if (!latestScreen) return;
+      openImageModal({
+        src: latestScreen,
+        title: `Экран Оператора — Задание #${task.id}`,
+        subtitle: `Статус: ${task.status} · Шаги: ${task.steps || 0}`,
+        fileName: `operator-task-${task.id}.png`,
+      });
+    });
     bind("#op-td-cancel", async () => {
       const ok = await confirmDialog({
         title: "Отменить задание Оператора?",

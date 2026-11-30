@@ -568,8 +568,13 @@ label.field-label {
   font-size: 12px;
   color: var(--muted);
   white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   max-height: 280px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scroll-behavior: auto;
 }
 
 /* Markdown внутри сообщений */
@@ -1014,5 +1019,181 @@ html:not(.dark) .alert-error { color: #b91c1c; }
   color: var(--text);
   background: rgba(124, 92, 255, 0.15);
 }
+
+/* Миниатюры картинок в сообщениях и действиях */
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.msg-img-thumb-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  cursor: pointer;
+  max-width: 148px;
+}
+.msg-img-thumb-wrap:hover {
+  border-color: var(--accent);
+}
+.msg-img-thumb {
+  width: 138px;
+  height: 86px;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+}
+.msg-img-caption {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.action-preview-img {
+  max-width: 240px;
+  max-height: 140px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  margin-top: 6px;
+  display: block;
+  cursor: zoom-in;
+  object-fit: cover;
+}
+
+/* Панель активных картинок сеанса */
+.session-images-bar {
+  border-top: 1px solid var(--border);
+  background: rgba(124, 92, 255, 0.04);
+  padding: 6px 12px;
+}
+.session-images-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.session-images-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 5px 0 2px;
+}
+.session-img-mini {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px 3px 3px;
+  border-radius: 8px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.09);
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 175px;
+}
+.session-img-mini.is-draft {
+  border-color: rgba(124, 92, 255, 0.5);
+  background: rgba(124, 92, 255, 0.1);
+}
+.session-img-mini.is-evicted {
+  border-color: var(--border);
+  background: var(--card-2);
+  opacity: 0.72;
+}
+.session-img-mini img {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.session-img-mini-name {
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-img-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+  margin-top: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.session-img-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card-2);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.session-img-card.is-active {
+  border-color: rgba(16, 185, 129, 0.5);
+}
+.session-img-card.is-draft {
+  border-color: rgba(124, 92, 255, 0.5);
+}
+.session-img-card.is-evicted {
+  opacity: 0.76;
+}
+.session-img-card-preview {
+  width: 100%;
+  height: 82px;
+  border-radius: 7px;
+  object-fit: cover;
+  background: #0d0d14;
+  cursor: zoom-in;
+}
+.session-img-badge {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.session-img-badge-active {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+.session-img-badge-draft {
+  background: rgba(124, 92, 255, 0.2);
+  color: var(--accent-2);
+}
+.session-img-badge-evicted {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--muted);
+}
+
+/* Просмотр картинки в полном размере */
+.img-modal-card {
+  max-width: 92vw;
+  width: auto;
+  min-width: 320px;
+}
+.img-modal-stage {
+  max-width: 86vw;
+  max-height: 70vh;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #09090f;
+  object-fit: contain;
+  display: block;
+  margin: 8px auto;
+}
+
 
 

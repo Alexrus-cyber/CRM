@@ -27,6 +27,7 @@ import argparse
 import base64
 import contextlib
 import errno
+import hashlib
 import hmac
 import html
 import http.client
@@ -3247,6 +3248,145 @@ def _count_message_images(messages: List[Dict[str, Any]]) -> int:
         if isinstance(parts, list):
             total += sum(1 for p in parts if isinstance(p, dict) and p.get("type") == "image_url")
     return total
+
+
+def _collect_message_image_urls(messages: List[Dict[str, Any]]) -> List[str]:
+    urls: List[str] = []
+    for msg in messages:
+        parts = msg.get("content")
+        if not isinstance(parts, list):
+            continue
+        for p in parts:
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                img_obj = p.get("image_url")
+                u = img_obj.get("url") if isinstance(img_obj, dict) else None
+                if isinstance(u, str) and u.startswith("data:image/"):
+                    urls.append(u)
+    return urls
+
+
+class _SessionImagesTracker:
+    """Отслеживает, какие изображения активны в контексте модели в течение сеанса."""
+
+    def __init__(self) -> None:
+        self.meta_by_id: Dict[str, Dict[str, Any]] = {}
+        self.order: List[str] = []
+        self.sent_previews: set[str] = set()
+        self.last_sig: Optional[Tuple[Any, ...]] = None
+
+    @staticmethod
+    def _img_id(url: str) -> str:
+        return hashlib.sha256(url.encode("utf-8", "ignore")).hexdigest()[:12]
+
+    def register(
+        self,
+        url: str,
+        *,
+        label: str = "",
+        source: str = "",
+        step: int = 0,
+        role: str = "tool",
+    ) -> str:
+        if not isinstance(url, str) or not url.startswith("data:image/"):
+            return ""
+        img_id = self._img_id(url)
+        if img_id not in self.meta_by_id:
+            self.order.append(img_id)
+            self.meta_by_id[img_id] = {
+                "id": img_id,
+                "url": url,
+                "label": (label or "Изображение")[:120],
+                "source": (source or "Контекст сеанса")[:160],
+                "step": int(step or 0),
+                "role": role,
+                "sizeBytes": len(url),
+            }
+        else:
+            existing = self.meta_by_id[img_id]
+            if label and existing.get("label") in ("", "Изображение"):
+                existing["label"] = label[:120]
+            if source and existing.get("source") in ("", "Контекст сеанса"):
+                existing["source"] = source[:160]
+        return img_id
+
+    def build_event(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        scope: str = "orchestrator",
+        step: int = 0,
+        vision_enabled: bool = True,
+        max_images_per_step: int = 3,
+        actor_name: str = "",
+        run_key: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        cur_urls = _collect_message_image_urls(messages)
+        active_ids: List[str] = []
+        seen_cur: set[str] = set()
+        for url in cur_urls:
+            img_id = self.register(url, label=f"Снимок (шаг {step})" if step else "Изображение", step=step)
+            if img_id and img_id not in seen_cur:
+                seen_cur.add(img_id)
+                active_ids.append(img_id)
+
+        sig = (scope, run_key, tuple(active_ids), bool(vision_enabled), int(max_images_per_step))
+        if sig == self.last_sig:
+            return None
+        self.last_sig = sig
+
+        active_items: List[Dict[str, Any]] = []
+        for img_id in active_ids:
+            m = self.meta_by_id[img_id]
+            item: Dict[str, Any] = {
+                "id": img_id,
+                "label": m["label"],
+                "source": m["source"],
+                "step": m["step"],
+                "role": m["role"],
+                "sizeBytes": m["sizeBytes"],
+                "active": True,
+            }
+            if img_id not in self.sent_previews:
+                item["preview"] = m["url"]
+                self.sent_previews.add(img_id)
+            active_items.append(item)
+
+        evicted_items: List[Dict[str, Any]] = []
+        evict_reason = (
+            "Модель не принимает изображения"
+            if not vision_enabled
+            else "Вытеснено из активного контекста для экономии места / новым снимком"
+        )
+        for img_id in self.order:
+            if img_id in seen_cur:
+                continue
+            m = self.meta_by_id[img_id]
+            ev_item: Dict[str, Any] = {
+                "id": img_id,
+                "label": m["label"],
+                "source": m["source"],
+                "step": m["step"],
+                "role": m["role"],
+                "sizeBytes": m["sizeBytes"],
+                "active": False,
+                "reason": evict_reason,
+            }
+            if img_id not in self.sent_previews:
+                ev_item["preview"] = m["url"]
+                self.sent_previews.add(img_id)
+            evicted_items.append(ev_item)
+
+        return {
+            "scope": scope,
+            "runKey": run_key,
+            "actorName": actor_name,
+            "step": int(step or 0),
+            "visionEnabled": bool(vision_enabled),
+            "maxImagesPerStep": int(max_images_per_step),
+            "images": active_items,
+            "evicted": evicted_items[-12:],
+            "evictedCount": len(evicted_items),
+        }
 
 
 def _trim_images_per_message(messages: List[Dict[str, Any]], max_images: int = 1) -> List[Dict[str, Any]]:
@@ -6499,6 +6639,24 @@ def run_subagent_session(
     empty_reply_nudges = 0
     allow_sub_images = True
     max_sub_images_per_step = 3
+    sub_img_tracker = _SessionImagesTracker()
+    for p in shared_att_imgs[:3]:
+        u = ((p.get("image_url") or {}) if isinstance(p.get("image_url"), dict) else {}).get("url")
+        if isinstance(u, str) and u.startswith("data:image/"):
+            sub_img_tracker.register(u, label="Общее вложение", source=f"Субагент «{sub_name}»", step=0, role="user")
+
+    def _emit_sub_active_images(step_num: int) -> None:
+        ev_img = sub_img_tracker.build_event(
+            sub_messages,
+            scope="subagent",
+            step=step_num,
+            vision_enabled=allow_sub_images,
+            max_images_per_step=max_sub_images_per_step,
+            actor_name=sub_name,
+            run_key=run_key,
+        )
+        if ev_img is not None:
+            _emit("active_images", ev_img)
 
     def _sub_approval_wrapper(req: Dict[str, Any]) -> Dict[str, Any]:
         if approval_fn is None:
@@ -6602,6 +6760,7 @@ def run_subagent_session(
 
             use_tools_for_step = use_tools and not force_no_tools_next
             force_no_tools_next = False
+            _emit_sub_active_images(step_in_chat)
             call_state: Dict[str, Any] = {}
             try:
                 data = call_model(
@@ -6642,10 +6801,12 @@ def run_subagent_session(
                 if img_count > 1 and _is_multi_image_limit_error(detail):
                     max_sub_images_per_step = 1
                     _trim_images_per_message(sub_messages, max_images=1)
+                    _emit_sub_active_images(step_in_chat)
                     continue
                 if img_count > 0 and _is_vision_rejection_error(detail):
                     allow_sub_images = False
                     _strip_old_images(sub_messages, keep_last_n=0)
+                    _emit_sub_active_images(step_in_chat)
                     continue
                 if use_tools and (
                     _parse_context_overflow_error(err_s) is not None
@@ -6661,6 +6822,7 @@ def run_subagent_session(
                 discovered_max_context = int(call_state["max_context"])
             if call_state.get("compacted_messages"):
                 sub_messages[:] = call_state["compacted_messages"]
+                _emit_sub_active_images(step_in_chat)
 
             choices = data.get("choices") or []
             if not choices:
@@ -6859,11 +7021,25 @@ def run_subagent_session(
                 for ev in t_events:
                     img = ev.pop("_image", None)
                     if isinstance(img, str) and img.startswith("data:image/"):
+                        sub_img_tracker.register(
+                            img,
+                            label=f"Скриншот ({tool_label})",
+                            source=f"Субагент «{sub_name}» · {t_name}",
+                            step=steps,
+                            role="tool",
+                        )
                         captured_imgs.append({"type": "image_url", "image_url": {"url": img}})
                     imgs = ev.pop("_images", None)
                     if isinstance(imgs, list):
                         for item_img in imgs[:3]:
                             if isinstance(item_img, str) and item_img.startswith("data:image/"):
+                                sub_img_tracker.register(
+                                    item_img,
+                                    label=f"Браузер ({tool_label})",
+                                    source=f"Субагент «{sub_name}» · {t_name}",
+                                    step=steps,
+                                    role="tool",
+                                )
                                 captured_imgs.append({"type": "image_url", "image_url": {"url": item_img}})
                     if ev.get("type") == "file":
                         sub_files.append(
@@ -6982,6 +7158,8 @@ def run_subagent_session(
                         "content": [{"type": "text", "text": res_txt}, *img_slice] if img_slice else res_txt,
                     }
                 )
+            if img_slice:
+                _emit_sub_active_images(step_in_chat)
 
             if (
                 step_in_chat >= handoff_steps_threshold
@@ -8952,6 +9130,36 @@ class Handler(BaseHTTPRequestHandler):
         direct_empty_reply_nudges = 0
         allow_agent_images = True
         max_agent_images_per_step = 6 if unlimited_role else 3
+        agent_img_tracker = _SessionImagesTracker()
+        if isinstance(attachments, list):
+            for att_it in (attachments if unlimited_role else attachments[:MAX_ATTACHMENTS]):
+                if not isinstance(att_it, dict):
+                    continue
+                att_img = att_it.get("image")
+                if isinstance(att_img, str) and att_img.startswith("data:image/"):
+                    agent_img_tracker.register(
+                        att_img,
+                        label=str(att_it.get("name") or "Вложение"),
+                        source="Вложение пользователя",
+                        step=0,
+                        role="user",
+                    )
+
+        def _emit_agent_active_images(step_num: int) -> None:
+            ev_img = agent_img_tracker.build_event(
+                messages,
+                scope=agent_role or "orchestrator",
+                step=step_num,
+                vision_enabled=allow_agent_images,
+                max_images_per_step=max_agent_images_per_step,
+                actor_name=(
+                    str(active_subagent_meta.get("name") or "Субагент")
+                    if (agent_role == "subagent" and active_subagent_meta)
+                    else ("Тестировщик" if agent_role == "tester" else "Агент")
+                ),
+            )
+            if ev_img is not None:
+                self.write(sse(ev_img, "active_images"))
         try:
             raw_token_cap = int(body.get("maxRunTokens") or 0)
         except (TypeError, ValueError):
@@ -9038,6 +9246,7 @@ class Handler(BaseHTTPRequestHandler):
                 step_forced_no_tools = force_no_tools_next
                 use_tools_for_step = use_tools and not step_forced_no_tools
                 force_no_tools_next = False
+                _emit_agent_active_images(steps)
                 call_state: Dict[str, Any] = {}
                 try:
                     with self._sse_keepalive():
@@ -9080,6 +9289,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.write(sse({"text": "Оставляю 1 скриншот для модели…"}, "status"))
                         max_agent_images_per_step = 1
                         _trim_images_per_message(messages, max_images=1)
+                        _emit_agent_active_images(steps)
                         continue
                     if (has_multimodal_images() or img_count > 0) and _is_vision_rejection_error(detail):
                         log("модель не принимает картинки — читаю только текст вложений")
@@ -9088,6 +9298,7 @@ class Handler(BaseHTTPRequestHandler):
                         strip_images()
                         _strip_old_images(messages, keep_last_n=0)
                         images = []
+                        _emit_agent_active_images(steps)
                         continue
                     if use_tools and (
                         _parse_context_overflow_error(raw_err) is not None
@@ -9104,6 +9315,7 @@ class Handler(BaseHTTPRequestHandler):
                     discovered_max_context = int(call_state["max_context"])
                 if call_state.get("compacted_messages"):
                     messages[:] = call_state["compacted_messages"]
+                    _emit_agent_active_images(steps)
 
                 choices = data.get("choices") or []
                 if not choices:
@@ -9402,11 +9614,25 @@ class Handler(BaseHTTPRequestHandler):
                     for event in events:
                         img = event.pop("_image", None)
                         if isinstance(img, str) and img.startswith("data:image/"):
+                            agent_img_tracker.register(
+                                img,
+                                label=f"Скриншот ({tool_label})",
+                                source=name,
+                                step=steps,
+                                role="tool",
+                            )
                             captured_screen_images.append({"type": "image_url", "image_url": {"url": img}})
                         imgs = event.pop("_images", None)
                         if isinstance(imgs, list):
                             for item_img in (imgs if unlimited_role else imgs[:3]):
                                 if isinstance(item_img, str) and item_img.startswith("data:image/"):
+                                    agent_img_tracker.register(
+                                        item_img,
+                                        label=f"Браузер ({tool_label})",
+                                        source=name,
+                                        step=steps,
+                                        role="tool",
+                                    )
                                     captured_screen_images.append({"type": "image_url", "image_url": {"url": item_img}})
                                     has_browser_images = True
                         if event["type"] == "file":
@@ -9590,6 +9816,8 @@ class Handler(BaseHTTPRequestHandler):
                             ),
                         }
                     )
+                if screen_slice:
+                    _emit_agent_active_images(steps)
 
                 if agent_role == "subagent" and steps >= direct_handoff_threshold:
                     sub_disp_name = str((active_subagent_meta or {}).get("name") or "Субагент")

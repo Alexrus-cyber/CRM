@@ -3527,8 +3527,29 @@ class HarnessServer:
                 context_obj["ragContext"] = rag_txt
                 context_obj["ragMeta"] = rag_meta
 
+        attachments_out: List[Dict[str, Any]] = []
+        raw_atts = body.get("attachments")
+        if isinstance(raw_atts, list):
+            for item in raw_atts[:16]:
+                if not isinstance(item, Mapping):
+                    continue
+                att_entry: Dict[str, Any] = {
+                    "name": str(item.get("name") or "файл")[:200],
+                    "text": str(item.get("text") or ""),
+                    "note": str(item.get("note") or ""),
+                }
+                img_v = item.get("image")
+                if isinstance(img_v, str) and img_v.startswith("data:image/"):
+                    att_entry["image"] = img_v
+                if item.get("sandboxPath"):
+                    att_entry["sandboxPath"] = str(item.get("sandboxPath"))
+                if item.get("fromHistory"):
+                    att_entry["fromHistory"] = True
+                attachments_out.append(att_entry)
+
         payload: Dict[str, Any] = {
             "messages": messages,
+            "attachments": attachments_out,
             "params": params_out,
             "settings": {
                 "baseUrl": base_url,
@@ -3632,6 +3653,10 @@ class HarnessServer:
             return
 
         full_payload = prep.get("payload") if isinstance(prep.get("payload"), dict) else {}
+        if not full_payload.get("attachments") and isinstance(body.get("attachments"), list) and body["attachments"]:
+            full_payload["attachments"] = [
+                dict(a) for a in body["attachments"][:16] if isinstance(a, Mapping)
+            ]
         # Если в БД CRM нет выбранной RAG-папки или GitHub (например, загружены в локальный fallback) — дополняем перед запуском
         rag_fid_req = _safe_int(body.get("ragFolderId"), 0)
         if rag_fid_req > 0:
@@ -3817,6 +3842,14 @@ class HarnessServer:
                         }
                         return f"event: subagent_run\ndata: {json.dumps(out, ensure_ascii=False)}\n\n"
                 return f"event: subagent_run\ndata: {json.dumps(parsed, ensure_ascii=False)}\n\n"
+            elif ev == "active_images":
+                rk = str(parsed.get("runKey") or "")
+                mapped = active_subagents.get(rk) if rk else None
+                if mapped:
+                    parsed["subagentRunId"] = mapped["runId"]
+                    parsed["subagentId"] = mapped["subagentId"]
+                    parsed["subagentConversationId"] = mapped["subagentConversationId"]
+                return f"event: {ev}\ndata: {json.dumps(parsed, ensure_ascii=False)}\n\n"
             elif ev in ("overseer_start", "overseer_status", "overseer_reasoning", "overseer_done"):
                 srk = str(parsed.get("subagentRunKey") or "")
                 mapped = active_subagents.get(srk)

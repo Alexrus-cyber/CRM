@@ -1,18 +1,22 @@
 import {
   apiFetch,
   apiJson,
+  bindAndRestoreReasoningScroll,
+  captureReasoningScroll,
   confirmDialog,
   consumeSseStream,
   esc,
   formatBytes,
   formatTokens,
   importFolderToRagNative,
+  openImageModal,
   promptDialog,
   readBrowserFileToAttachment,
   readClipboardImages,
   renderMarkdown,
   showToast,
   subscribeAppEvents,
+  syncReasoningBodyScroll,
   uploadFilesToRag,
 } from "/app.js";
 
@@ -29,6 +33,9 @@ export function mountChatTab(root, ctx) {
     activeChatId: 0,
     messages: [],
     openDetails: new Set(),
+    reasoningScroll: new Map(),
+    chatScroll: { sticky: true, scrollTop: 0 },
+    sessionImagesExpanded: false,
     ragFolders: [],
     selectedRagId: 0,
     ragQuery: "",
@@ -225,6 +232,7 @@ export function mountChatTab(root, ctx) {
             </div>
           </div>
 
+          <div id="chat-session-images-bar" class="session-images-bar" hidden></div>
           <div id="chat-composer" class="composer">
             <div id="chat-att-chips" class="att-chips"></div>
             <div class="row" style="align-items:flex-end;">
@@ -244,11 +252,20 @@ export function mountChatTab(root, ctx) {
 
   const elChats = root.querySelector("#chat-list");
   const elMsgs = root.querySelector("#chat-messages");
+  const elSessionImages = root.querySelector("#chat-session-images-bar");
   const elInput = root.querySelector("#chat-input");
   const elComposer = root.querySelector("#chat-composer");
   const elChips = root.querySelector("#chat-att-chips");
   const elSend = root.querySelector("#chat-send-btn");
   const elStop = root.querySelector("#chat-stop-btn");
+
+  if (elMsgs) {
+    elMsgs.onscroll = () => {
+      const maxScroll = Math.max(0, elMsgs.scrollHeight - elMsgs.clientHeight);
+      const atBottom = maxScroll <= 2 || (maxScroll - elMsgs.scrollTop) <= 32;
+      st.chatScroll = { sticky: atBottom, scrollTop: elMsgs.scrollTop };
+    };
+  }
 
   const elSearchInput = root.querySelector("#chat-search-input");
   const elSearchClear = root.querySelector("#chat-search-clear");
@@ -336,6 +353,8 @@ export function mountChatTab(root, ctx) {
           if (st.activeChatId === id) {
             st.activeChatId = 0;
             st.messages = [];
+            st.reasoningScroll.clear();
+            st.chatScroll.sticky = true;
           }
           await refreshChats();
           renderMessages();
@@ -409,21 +428,158 @@ export function mountChatTab(root, ctx) {
     });
   };
 
+  const renderChatSessionImagesBar = () => {
+    if (!elSessionImages) return;
+    const draftImages = st.pendingFiles
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ f }) => f.kind === "image" && f.preview)
+      .map(({ f, idx }) => ({
+        key: `draft-${idx}`,
+        draftIdx: idx,
+        status: "draft",
+        label: f.name || "Картинка",
+        source: "Черновик (будет отправлена)",
+        preview: f.preview,
+      }));
+    const activeHistory = [];
+    const mutedHistory = [];
+    st.messages.forEach((m, msgIdx) => {
+      if (!Array.isArray(m.images)) return;
+      m.images.forEach((im, imIdx) => {
+        if (!im?.preview) return;
+        const entry = {
+          key: `hist-${msgIdx}-${imIdx}`,
+          msgIdx,
+          imIdx,
+          status: im.activeInContext !== false ? "active" : "evicted",
+          label: im.name || `Картинка #${imIdx + 1}`,
+          source: im.activeInContext !== false ? `Ход ${msgIdx + 1} (передаётся модели)` : `Ход ${msgIdx + 1} (убрана из контекста)`,
+          preview: im.preview,
+        };
+        if (entry.status === "active") activeHistory.push(entry);
+        else mutedHistory.push(entry);
+      });
+    });
+
+    const totalCount = draftImages.length + activeHistory.length + mutedHistory.length;
+    if (totalCount === 0) {
+      elSessionImages.hidden = true;
+      elSessionImages.innerHTML = "";
+      return;
+    }
+    elSessionImages.hidden = false;
+    const allItems = [...draftImages, ...activeHistory, ...mutedHistory];
+    const stripSource = (draftImages.length || activeHistory.length) ? [...draftImages, ...activeHistory] : mutedHistory;
+
+    elSessionImages.innerHTML = `
+      <div class="session-images-head">
+        <div class="row" style="gap:6px;">
+          <span>🖼 <b>Картинки в диалоге:</b></span>
+          <span class="badge ${(activeHistory.length + draftImages.length) > 0 ? "badge-emerald" : ""}">В контексте: ${activeHistory.length}${draftImages.length ? ` + ${draftImages.length} к отправке` : ""}</span>
+          ${mutedHistory.length ? `<span class="badge">Скрыто: ${mutedHistory.length}</span>` : ""}
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" data-chat-si-toggle>
+          ${st.sessionImagesExpanded ? "Свернуть ▴" : `Все (${totalCount}) ▾`}
+        </button>
+      </div>
+      ${!st.sessionImagesExpanded && stripSource.length ? `
+        <div class="session-images-strip">
+          ${stripSource.map((it) => `
+            <div class="session-img-mini ${it.status === "draft" ? "is-draft" : (it.status === "evicted" ? "is-evicted" : "")}" data-chat-si-open="${esc(it.key)}" title="${esc(`${it.label} — ${it.source}`)}">
+              <img src="${esc(it.preview)}" alt="" />
+              <span class="session-img-mini-name">${esc(it.label)}</span>
+              <span class="session-img-badge ${it.status === "draft" ? "session-img-badge-draft" : (it.status === "active" ? "session-img-badge-active" : "session-img-badge-evicted")}">
+                ${it.status === "draft" ? "черновик" : (it.status === "active" ? "в контексте" : "скрыта")}
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+      ${st.sessionImagesExpanded ? `
+        <div class="session-img-grid">
+          ${allItems.map((it) => `
+            <div class="session-img-card ${it.status === "active" ? "is-active" : (it.status === "draft" ? "is-draft" : "is-evicted")}">
+              <img class="session-img-card-preview" src="${esc(it.preview)}" alt="${esc(it.label)}" data-chat-si-open="${esc(it.key)}" />
+              <div class="row-between" style="gap:4px;">
+                <span class="session-img-badge ${it.status === "active" ? "session-img-badge-active" : (it.status === "draft" ? "session-img-badge-draft" : "session-img-badge-evicted")}">
+                  ${it.status === "active" ? "● В контексте" : (it.status === "draft" ? "К отправке" : "Скрыта")}
+                </span>
+                <div class="row" style="gap:2px;">
+                  ${it.status !== "draft" ? `<button type="button" class="btn btn-xs btn-ghost" data-chat-si-ctx="${it.msgIdx}:${it.imIdx}" title="${it.status === "active" ? "Убрать из контекста модели" : "Вернуть в контекст модели"}">${it.status === "active" ? "🙈" : "👁"}</button>` : ""}
+                  ${it.status === "draft" ? `<button type="button" class="btn btn-xs btn-ghost text-red" data-chat-si-rm-draft="${it.draftIdx}" title="Убрать">✕</button>` : ""}
+                </div>
+              </div>
+              <div style="font-size:11px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(it.label)}</div>
+              <div class="muted" style="font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(it.source)}</div>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+    `;
+
+    const byKey = new Map(allItems.map((x) => [x.key, x]));
+    const toggleBtn = elSessionImages.querySelector("[data-chat-si-toggle]");
+    if (toggleBtn) {
+      toggleBtn.onclick = () => {
+        st.sessionImagesExpanded = !st.sessionImagesExpanded;
+        renderChatSessionImagesBar();
+      };
+    }
+    elSessionImages.querySelectorAll("[data-chat-si-open]").forEach((el) => {
+      el.onclick = () => {
+        const it = byKey.get(el.getAttribute("data-chat-si-open"));
+        if (!it?.preview) return;
+        openImageModal({
+          src: it.preview,
+          title: it.label,
+          subtitle: it.source,
+          fileName: it.label,
+        });
+      };
+    });
+    elSessionImages.querySelectorAll("[data-chat-si-ctx]").forEach((btn) => {
+      btn.onclick = () => {
+        const [mIdx, imIdx] = btn.getAttribute("data-chat-si-ctx").split(":").map(Number);
+        const im = st.messages[mIdx]?.images?.[imIdx];
+        if (!im) return;
+        im.activeInContext = im.activeInContext === false;
+        renderChatSessionImagesBar();
+      };
+    });
+    elSessionImages.querySelectorAll("[data-chat-si-rm-draft]").forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.getAttribute("data-chat-si-rm-draft"));
+        if (Number.isFinite(idx) && idx >= 0 && idx < st.pendingFiles.length) {
+          st.pendingFiles.splice(idx, 1);
+          renderPendingChips();
+        }
+      };
+    });
+  };
+
   const renderPendingChips = () => {
     elChips.innerHTML = st.pendingFiles.map((f, idx) => `
       <span class="att-chip">
-        ${f.preview ? `<img src="${esc(f.preview)}" class="att-thumb" alt="" />` : "<span>📄</span>"}
+        ${f.preview ? `<img src="${esc(f.preview)}" class="att-thumb" data-chat-chip-view="${idx}" style="cursor:zoom-in;" alt="" />` : "<span>📄</span>"}
         <span>${esc(f.name)}</span>
         <span class="muted">(${esc(formatBytes(f.size))})</span>
         <button type="button" class="btn btn-xs btn-ghost" data-rm-att="${idx}">✕</button>
       </span>
     `).join("");
+    elChips.querySelectorAll("[data-chat-chip-view]").forEach((img) => {
+      img.onclick = () => {
+        const f = st.pendingFiles[Number(img.getAttribute("data-chat-chip-view"))];
+        if (!f?.preview) return;
+        openImageModal({ src: f.preview, title: f.name || "Вложение", subtitle: "Будет отправлено в запросе", fileName: f.name });
+      };
+    });
     elChips.querySelectorAll("[data-rm-att]").forEach((b) => {
       b.onclick = () => {
         st.pendingFiles.splice(Number(b.getAttribute("data-rm-att")), 1);
         renderPendingChips();
       };
     });
+    renderChatSessionImagesBar();
   };
 
   const renderMessages = () => {
@@ -440,12 +596,23 @@ export function mountChatTab(root, ctx) {
           <p class="muted mt-1">Отправьте первый вопрос — история автоматически сохранится в базе CRM.</p>
         </div>
       `;
+      renderChatSessionImagesBar();
       return;
     }
+
+    captureReasoningScroll(elMsgs, st.reasoningScroll, "data-reason-key");
 
     elMsgs.innerHTML = st.messages.map((m, idx) => {
       const isUser = m.role === "user";
       const atts = Array.isArray(m.attachments) ? m.attachments : [];
+      const uImgs = Array.isArray(m.images) && m.images.length
+        ? `<div class="msg-images">${m.images.map((im, imIdx) => `
+            <div class="msg-img-thumb-wrap" data-chat-view-img="${idx}:${imIdx}" title="${esc(im.name || "Открыть изображение")}">
+              <img class="msg-img-thumb" src="${esc(im.preview)}" alt="${esc(im.name || "Изображение")}" />
+              <div class="msg-img-caption">${esc(im.name || "Изображение")}</div>
+            </div>
+          `).join("")}</div>`
+        : "";
       const rKey = `chat-r-${idx}`;
       const isOpen = st.openDetails.has(rKey) || (m.streaming && !m.text);
       const reasoningHtml = !isUser && m.reasoning
@@ -470,20 +637,53 @@ export function mountChatTab(root, ctx) {
             <span>${usageLine}</span>
           </div>
           ${reasoningHtml}
-          <div class="md-content">${isUser ? esc(m.text).replace(/\n/g, "<br/>") : renderMarkdown(m.text || (m.streaming ? "…" : ""))}</div>
+          <div class="md-content" data-chat-content>${isUser ? esc(m.text).replace(/\n/g, "<br/>") : renderMarkdown(m.text || (m.streaming ? "…" : ""))}</div>
+          ${uImgs}
           ${attHtml}
         </div>
       `;
     }).join("");
-    elMsgs.querySelectorAll("details[data-reason-key]").forEach((det) => {
-      det.ontoggle = () => {
-        const k = det.getAttribute("data-reason-key");
-        if (det.open) st.openDetails.add(k);
-        else st.openDetails.delete(k);
+    bindAndRestoreReasoningScroll(elMsgs, st.reasoningScroll, "data-reason-key", (k, isOpen) => {
+      if (isOpen) st.openDetails.add(k);
+      else st.openDetails.delete(k);
+    });
+    elMsgs.querySelectorAll("[data-chat-view-img]").forEach((el) => {
+      el.onclick = () => {
+        const [mIdx, imIdx] = el.getAttribute("data-chat-view-img").split(":").map(Number);
+        const im = st.messages[mIdx]?.images?.[imIdx];
+        if (!im?.preview) return;
+        openImageModal({ src: im.preview, title: im.name || "Изображение", subtitle: `Ход ${mIdx + 1}`, fileName: im.name || "image.png" });
       };
     });
-    elMsgs.scrollTop = elMsgs.scrollHeight;
+    if (st.chatScroll.sticky) {
+      elMsgs.scrollTop = elMsgs.scrollHeight;
+    }
+    renderChatSessionImagesBar();
   };
+
+  function updateChatStreamingInPlace(msgIdx, assistantMsg, { hasReasoning, hasDelta }) {
+    const bubble = elMsgs.querySelector(`[data-msg-idx="${msgIdx}"]`);
+    if (!bubble) return false;
+    if (hasReasoning) {
+      const rKey = `chat-r-${msgIdx}`;
+      const det = bubble.querySelector(`details[data-reason-key="${rKey}"]`);
+      const body = det?.querySelector(".reasoning-body");
+      const label = det?.querySelector("summary > span");
+      if (!det || !body) return false;
+      if (label) label.textContent = `🧠 Раздумья модели (${assistantMsg.reasoning.length} симв.)`;
+      body.textContent = assistantMsg.reasoning;
+      if (det.open) syncReasoningBodyScroll(body, st.reasoningScroll, rKey);
+    }
+    if (hasDelta) {
+      const contentEl = bubble.querySelector("[data-chat-content]");
+      if (!contentEl) return false;
+      contentEl.innerHTML = renderMarkdown(assistantMsg.text || (assistantMsg.streaming ? "…" : ""));
+    }
+    if (st.chatScroll.sticky) {
+      elMsgs.scrollTop = elMsgs.scrollHeight;
+    }
+    return true;
+  }
 
   async function refreshChats(opts = {}) {
     try {
@@ -531,6 +731,10 @@ export function mountChatTab(root, ctx) {
       }
       st.activeChatId = id;
       st.messages = incoming;
+      if (!opts.quiet) {
+        st.reasoningScroll.clear();
+        st.chatScroll.sticky = true;
+      }
       renderChatList();
       renderMessages();
     } catch (err) {
@@ -597,34 +801,53 @@ export function mountChatTab(root, ctx) {
     const text = elInput.value.trim();
     if (!text && st.pendingFiles.length === 0) return;
 
-    const outgoingContent = (() => {
-      const textFiles = st.pendingFiles.filter((f) => f.kind === "text" && f.text);
-      const images = st.pendingFiles.filter((f) => f.kind === "image" && f.preview);
-      const metaOnly = st.pendingFiles.filter((f) => f.kind === "unreadable");
-      let combined = text;
-      if (textFiles.length) {
-        combined += "\n\n" + textFiles.map((f) => `--- Файл ${f.name} ---\n${f.text}`).join("\n\n");
-      }
-      if (metaOnly.length) {
-        combined += "\n\n" + metaOnly.map((f) => `[Вложение ${f.name}: ${f.note}]`).join("\n");
-      }
-      if (images.length) {
-        return [
+    const textFiles = st.pendingFiles.filter((f) => f.kind === "text" && f.text);
+    const images = st.pendingFiles.filter((f) => f.kind === "image" && f.preview);
+    const metaOnly = st.pendingFiles.filter((f) => f.kind === "unreadable");
+    let combined = text;
+    if (textFiles.length) {
+      combined += "\n\n" + textFiles.map((f) => `--- Файл ${f.name} ---\n${f.text}`).join("\n\n");
+    }
+    if (metaOnly.length) {
+      combined += "\n\n" + metaOnly.map((f) => `[Вложение ${f.name}: ${f.note}]`).join("\n");
+    }
+    const outgoingContent = images.length
+      ? [
           { type: "text", text: combined || "Посмотри на приложенные изображения" },
           ...images.map((img) => ({ type: "image_url", image_url: { url: img.preview } })),
-        ];
+        ]
+      : combined;
+
+    const buildMessageContent = (m) => {
+      if (m.role !== "user") return m.rawContent || m.text;
+      if (Array.isArray(m.images) && m.images.length) {
+        const activeImgs = m.images.filter((im) => im.activeInContext !== false && im.preview);
+        const base = m.baseText ?? m.text;
+        return activeImgs.length
+          ? [{ type: "text", text: base || "Посмотри на приложенные изображения" }, ...activeImgs.map((im) => ({ type: "image_url", image_url: { url: im.preview } }))]
+          : base;
       }
-      return combined;
-    })();
+      return m.rawContent || m.text;
+    };
 
     const attMeta = st.pendingFiles.map((f) => ({ name: f.name, kind: f.kind, size: f.size, note: f.note }));
+    const userImages = images.map((img) => ({ name: img.name || "Изображение", preview: img.preview, activeInContext: true }));
     const historyToSend = [
-      ...st.messages.map((m) => ({ role: m.role, content: m.rawContent || m.text })),
+      ...st.messages.map((m) => ({ role: m.role, content: buildMessageContent(m) })),
       { role: "user", content: outgoingContent },
     ];
 
-    st.messages.push({ role: "user", text: text || "[Файлы]", rawContent: outgoingContent, attachments: attMeta });
+    st.chatScroll.sticky = true;
+    st.messages.push({
+      role: "user",
+      text: text || "[Файлы]",
+      baseText: combined,
+      rawContent: outgoingContent,
+      attachments: attMeta,
+      ...(userImages.length ? { images: userImages } : {}),
+    });
     const assistantMsg = { role: "assistant", text: "", reasoning: "", streaming: true };
+    const assistantIdx = st.messages.length;
     st.messages.push(assistantMsg);
     elInput.value = "";
     st.pendingFiles = [];
@@ -661,8 +884,10 @@ export function mountChatTab(root, ctx) {
       }
       await consumeSseStream(res, (_ev, data) => {
         if (!data || typeof data !== "object") return;
-        if (data.delta) assistantMsg.text += String(data.delta);
-        if (data.reasoning) assistantMsg.reasoning += String(data.reasoning);
+        const hasDelta = Boolean(data.delta);
+        const hasReasoning = Boolean(data.reasoning);
+        if (hasDelta) assistantMsg.text += String(data.delta);
+        if (hasReasoning) assistantMsg.reasoning += String(data.reasoning);
         if (data.usage) assistantMsg.usage = data.usage;
         if (data.ragHits) assistantMsg.ragHits = data.ragHits;
         if (data.done) {
@@ -674,6 +899,10 @@ export function mountChatTab(root, ctx) {
           if (data.reasoningDowngraded) {
             showToast("Режим раздумий понижен по правилам вашей роли", "info");
           }
+        }
+        const onlyStream = (hasDelta || hasReasoning) && !data.usage && !data.done && !data.ragHits;
+        if (onlyStream && updateChatStreamingInPlace(assistantIdx, assistantMsg, { hasReasoning, hasDelta })) {
+          return;
         }
         renderMessages();
       });
@@ -784,6 +1013,8 @@ export function mountChatTab(root, ctx) {
       if (res.chat?.id) {
         st.activeChatId = res.chat.id;
         st.messages = [];
+        st.reasoningScroll.clear();
+        st.chatScroll.sticky = true;
         await refreshChats();
         renderMessages();
       }

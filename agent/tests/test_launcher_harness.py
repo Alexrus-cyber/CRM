@@ -19,7 +19,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
-from launcher import crm_client, desktop_window, file_extract, harness_server
+AGENT_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = AGENT_DIR.parent
+for p in (str(REPO_ROOT), str(AGENT_DIR)):
+    if p in sys.path:
+        sys.path.remove(p)
+    sys.path.insert(0, p)
+
+if "agent" in sys.modules and hasattr(sys.modules["agent"], "_SessionImagesTracker"):
+    local_agent = sys.modules["agent"]
+else:
+    from agent import agent as local_agent  # noqa: E402
+from launcher import crm_client, desktop_window, file_extract, harness_server  # noqa: E402
 
 
 class FakeServersMixin:
@@ -1382,6 +1393,159 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                     os.environ.pop("CRM_LAUNCHER_CONFIG", None)
                 else:
                     os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_session_images_tracker_prepare_attachments_and_streaming_scroll_ui(self) -> None:
+        # 1. _SessionImagesTracker отслеживает активные и вытесненные картинки без дублей preview
+        tracker = local_agent._SessionImagesTracker()
+        img1 = "data:image/png;base64,AAAA1111"
+        img2 = "data:image/png;base64,BBBB2222"
+        tracker.register(img1, label="Вложение 1", source="Вложение пользователя", step=0, role="user")
+
+        msgs: List[Dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Посмотри"},
+                    {"type": "image_url", "image_url": {"url": img1}},
+                ],
+            }
+        ]
+        ev1 = tracker.build_event(msgs, scope="orchestrator", step=1, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev1)
+        assert ev1 is not None
+        self.assertEqual(len(ev1["images"]), 1)
+        self.assertEqual(ev1["images"][0]["label"], "Вложение 1")
+        self.assertEqual(ev1["images"][0].get("preview"), img1)
+        self.assertEqual(ev1["evictedCount"], 0)
+
+        # Повтор с тем же составом — не шлёт лишний SSE кадр
+        ev_same = tracker.build_event(msgs, scope="orchestrator", step=1, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNone(ev_same)
+
+        # На шаге 2 img1 вытесняется новым скриншотом img2
+        local_agent._strip_old_images(msgs, keep_last_n=0)
+        tracker.register(img2, label="Браузер (browse_project)", source="browse_project", step=2, role="tool")
+        msgs.append({"role": "user", "content": [{"type": "text", "text": "Скрин"}, {"type": "image_url", "image_url": {"url": img2}}]})
+        ev2 = tracker.build_event(msgs, scope="orchestrator", step=2, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev2)
+        assert ev2 is not None
+        self.assertEqual(len(ev2["images"]), 1)
+        self.assertEqual(ev2["images"][0]["label"], "Браузер (browse_project)")
+        self.assertEqual(ev2["images"][0].get("preview"), img2)
+        self.assertEqual(ev2["evictedCount"], 1)
+        self.assertEqual(ev2["evicted"][0]["label"], "Вложение 1")
+        self.assertNotIn("preview", ev2["evicted"][0])  # preview уже был отправлен ранее
+
+        # При отключении vision на шаге 2 активных становится 0
+        local_agent._strip_old_images(msgs, keep_last_n=0)
+        ev3 = tracker.build_event(msgs, scope="orchestrator", step=2, vision_enabled=False, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev3)
+        assert ev3 is not None
+        self.assertFalse(ev3["visionEnabled"])
+        self.assertEqual(len(ev3["images"]), 0)
+        self.assertEqual(ev3["evictedCount"], 2)
+
+        # 2. _fallback_prepare_agent сохраняет attachments, а /api/ai/agent прокидывает active_images SSE
+        def crm_ok(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            raw = json.dumps({"ok": True}).encode("utf-8")
+            if path == "/api/ai/settings":
+                raw = json.dumps({"settings": {"baseUrl": "https://api.openai.com/v1", "model": "gpt-4o"}}).encode("utf-8")
+            elif path == "/api/launcher/agent/prepare":
+                h.send_response(404)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", "2")
+                h.end_headers()
+                h.wfile.write(b"{}")
+                return
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        seen_agent_run: List[Dict[str, Any]] = []
+
+        def fake_agent(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True, "workspace": "."}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/run":
+                seen_agent_run.append(json.loads(body.decode("utf-8")))
+                sse_body = (
+                    f"event: active_images\ndata: {json.dumps(ev1, ensure_ascii=False)}\n\n"
+                    f"event: done\ndata: {json.dumps({'text': 'Готово'})}\n\n"
+                ).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Content-Length", str(len(sse_body)))
+                h.end_headers()
+                h.wfile.write(sse_body)
+                return
+            h.send_response(404)
+            h.end_headers()
+
+        crm_srv, crm_port = self.start_json_server(crm_ok)
+        ag_srv, ag_port = self.start_json_server(fake_agent)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                srv.start()
+                srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+                srv.settings.crm_session_token = "tok_img_test"
+                srv._agent_port = ag_port
+
+                prep = srv._fallback_prepare_agent({
+                    "messages": [{"role": "user", "content": "Проверь скрин"}],
+                    "attachments": [{"name": "screen.png", "image": img1, "note": ""}],
+                })
+                self.assertEqual(len(prep["payload"]["attachments"]), 1)
+                self.assertEqual(prep["payload"]["attachments"][0]["image"], img1)
+
+                req = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent",
+                    data=json.dumps({
+                        "messages": [{"role": "user", "content": "Проверь скрин"}],
+                        "attachments": [{"name": "screen.png", "image": img1}],
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sse_text = resp.read().decode("utf-8")
+                self.assertIn("event: active_images", sse_text)
+                self.assertIn("Вложение 1", sse_text)
+                self.assertEqual(seen_agent_run[0]["attachments"][0]["image"], img1)
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+        # 3. Проверка инвариантов UI для скролла раздумий и отображения активных картинок
+        ui_dir = REPO_ROOT / "launcher" / "ui"
+        css_txt = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        app_txt = (ui_dir / "app.js").read_text(encoding="utf-8")
+        ag_txt = (ui_dir / "tab_agent.js").read_text(encoding="utf-8")
+        chat_txt = (ui_dir / "tab_chat.js").read_text(encoding="utf-8")
+        self.assertIn("overscroll-behavior: contain", css_txt)
+        self.assertIn("overflow-anchor: none", css_txt)
+        for fn in ("captureReasoningScroll", "bindAndRestoreReasoningScroll", "syncReasoningBodyScroll", "openImageModal"):
+            self.assertIn(fn, app_txt)
+        self.assertIn("updateAgentStreamingInPlace", ag_txt)
+        self.assertIn("ag-session-images-bar", ag_txt)
+        self.assertIn('ev === "active_images"', ag_txt)
+        self.assertIn("updateChatStreamingInPlace", chat_txt)
+        self.assertIn("chat-session-images-bar", chat_txt)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 import {
   apiFetch,
   apiJson,
+  bindAndRestoreReasoningScroll,
+  captureReasoningScroll,
   confirmDialog,
   consumeSseStream,
   esc,
@@ -9,6 +11,7 @@ import {
   formatTokens,
   importFolderToRagNative,
   openExternalUrl,
+  openImageModal,
   promptDialog,
   readBrowserFileToAttachment,
   readClipboardImages,
@@ -16,6 +19,7 @@ import {
   saveHarnessStatePatch,
   showToast,
   subscribeAppEvents,
+  syncReasoningBodyScroll,
   triggerFileDownload,
   uploadFilesToRag,
   withHtQuery,
@@ -52,10 +56,26 @@ export function mountAgentTab(root, ctx) {
     activeConvId: 0,
     messages: [],
     openDetails: new Set(),
+    reasoningScroll: new Map(),
+    directReasoningScroll: new Map(),
+    chatScroll: { sticky: true, scrollTop: 0 },
     pendingFiles: [],
     streaming: false,
     abortCtrl: null,
     approvals: [],
+    sessionImages: {
+      expanded: false,
+      hasServerReport: false,
+      visionEnabled: true,
+      maxImagesPerStep: 3,
+      scope: "orchestrator",
+      actorName: "Агент",
+      step: 0,
+      previews: new Map(),
+      active: [],
+      evicted: [],
+      evictedCount: 0,
+    },
 
     sandbox: { available: false, files: [], items: [], rootFiles: [], projects: [], processes: [], totalProjects: 0, totalFiles: 0, totalSize: 0, root: "" },
     sandboxProject: String(savedAg.sandboxProject || ""),
@@ -196,6 +216,7 @@ export function mountAgentTab(root, ctx) {
             <div class="chat-box">
               <div id="ag-messages" class="chat-messages"></div>
               <div id="ag-approvals-host" style="padding:0 12px;"></div>
+              <div id="ag-session-images-bar" class="session-images-bar" hidden></div>
               <div id="ag-composer" class="composer">
                 <div id="ag-att-chips" class="att-chips"></div>
                 <div class="row" style="align-items:flex-end;">
@@ -432,6 +453,295 @@ export function mountAgentTab(root, ctx) {
   // ---- Чаты Агента ----
   const elMsgs = root.querySelector("#ag-messages");
   const elApprovals = root.querySelector("#ag-approvals-host");
+  const elSessionImages = root.querySelector("#ag-session-images-bar");
+
+  if (elMsgs) {
+    elMsgs.onscroll = () => {
+      const maxScroll = Math.max(0, elMsgs.scrollHeight - elMsgs.clientHeight);
+      const atBottom = maxScroll <= 2 || (maxScroll - elMsgs.scrollTop) <= 32;
+      st.chatScroll = { sticky: atBottom, scrollTop: elMsgs.scrollTop };
+    };
+  }
+
+  function resetSessionImagesState() {
+    st.sessionImages.hasServerReport = false;
+    st.sessionImages.visionEnabled = true;
+    st.sessionImages.maxImagesPerStep = 3;
+    st.sessionImages.scope = "orchestrator";
+    st.sessionImages.actorName = "Агент";
+    st.sessionImages.step = 0;
+    st.sessionImages.active = [];
+    st.sessionImages.evicted = [];
+    st.sessionImages.evictedCount = 0;
+    st.sessionImages.previews.clear();
+  }
+
+  function applyActiveImagesEvent(data) {
+    if (!data || typeof data !== "object") return;
+    const si = st.sessionImages;
+    si.hasServerReport = true;
+    if (typeof data.visionEnabled === "boolean") si.visionEnabled = data.visionEnabled;
+    if (Number.isFinite(Number(data.maxImagesPerStep))) si.maxImagesPerStep = Number(data.maxImagesPerStep);
+    if (data.scope) si.scope = String(data.scope);
+    if (data.actorName) si.actorName = String(data.actorName);
+    if (Number.isFinite(Number(data.step))) si.step = Number(data.step);
+
+    const mapItem = (it) => {
+      const id = String(it?.id || "");
+      const preview = typeof it?.preview === "string" && it.preview.startsWith("data:image/")
+        ? it.preview
+        : (id ? (si.previews.get(id) || "") : "");
+      if (id && preview) si.previews.set(id, preview);
+      return {
+        id,
+        label: String(it?.label || "Изображение"),
+        source: String(it?.source || ""),
+        role: String(it?.role || "user"),
+        step: Number(it?.step || 0),
+        reason: String(it?.reason || ""),
+        preview,
+      };
+    };
+
+    si.active = Array.isArray(data.images) ? data.images.map(mapItem) : [];
+    si.evicted = Array.isArray(data.evicted) ? data.evicted.map(mapItem) : [];
+    si.evictedCount = Number(data.evictedCount ?? si.evicted.length) || 0;
+    renderSessionImagesBar();
+  }
+
+  function collectFallbackMessageImages() {
+    const items = [];
+    const seen = new Set();
+    for (let mIdx = 0; mIdx < st.messages.length; mIdx += 1) {
+      const m = st.messages[mIdx];
+      if (Array.isArray(m.images)) {
+        for (const im of m.images) {
+          if (!im?.preview || seen.has(im.preview)) continue;
+          seen.add(im.preview);
+          items.push({
+            id: `msg-${mIdx}-${items.length}`,
+            label: im.name || "Вложение",
+            source: "Сообщение пользователя",
+            step: mIdx + 1,
+            preview: im.preview,
+            fromMsgIdx: mIdx,
+          });
+        }
+      }
+      if (Array.isArray(m.actions)) {
+        for (const a of m.actions) {
+          if (typeof a?.preview === "string" && a.preview.startsWith("data:image/") && !seen.has(a.preview)) {
+            seen.add(a.preview);
+            items.push({
+              id: `act-${mIdx}-${items.length}`,
+              label: a.label || a.tool || a.type || "Скриншот",
+              source: "Действие агента",
+              step: Number(a.step || mIdx + 1),
+              preview: a.preview,
+              fromMsgIdx: mIdx,
+            });
+          }
+        }
+      }
+    }
+    return items;
+  }
+
+  function reattachSessionImage(item) {
+    if (!item?.preview) return showToast("Превью картинки недоступно для повторного вложения", "error");
+    const exists = st.pendingFiles.some((f) => f.kind === "image" && f.preview === item.preview);
+    if (exists) return showToast("Эта картинка уже прикреплена к запросу", "info");
+    const rawName = String(item.label || "image.png").replace(/[<>:"/\\|?*]+/g, "_");
+    const name = /\.(png|jpe?g|webp|gif)$/i.test(rawName) ? rawName : `${rawName}.png`;
+    st.pendingFiles.push({
+      name,
+      kind: "image",
+      preview: item.preview,
+      text: "",
+      note: `[Повторно вложено из сеанса: ${name}]`,
+    });
+    renderPendingAtts();
+    showToast(`Картинка «${name}» добавлена к запросу`, "ok");
+  }
+
+  function renderSessionImagesBar() {
+    if (!elSessionImages) return;
+    const si = st.sessionImages;
+    const draftImages = st.pendingFiles
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ f }) => f.kind === "image" && f.preview)
+      .map(({ f, idx }) => ({
+        key: `draft-${idx}`,
+        draftIdx: idx,
+        status: "draft",
+        label: f.name || "Картинка",
+        source: "Черновик (будет отправлена)",
+        preview: f.preview,
+      }));
+
+    const fallbackItems = collectFallbackMessageImages();
+    let activeImages = [];
+    let evictedImages = [];
+
+    if (si.hasServerReport) {
+      activeImages = si.active.map((it, idx) => ({
+        key: `act-${it.id || idx}`,
+        status: "active",
+        label: it.label,
+        source: it.source ? `${it.source}${it.step ? ` · шаг ${it.step}` : ""}` : `Шаг ${it.step || 0}`,
+        preview: it.preview || (it.id ? si.previews.get(it.id) || "" : ""),
+      }));
+      const activeSrcs = new Set(activeImages.map((x) => x.preview).filter(Boolean));
+      const seenEv = new Set();
+      for (const it of si.evicted) {
+        const src = it.preview || (it.id ? si.previews.get(it.id) || "" : "");
+        if (src) seenEv.add(src);
+        evictedImages.push({
+          key: `ev-${it.id || evictedImages.length}`,
+          status: "evicted",
+          label: it.label,
+          source: it.reason || it.source || "Вытеснена из контекста",
+          preview: src,
+        });
+      }
+      for (const fb of fallbackItems) {
+        if (activeSrcs.has(fb.preview) || seenEv.has(fb.preview)) continue;
+        seenEv.add(fb.preview);
+        evictedImages.push({
+          key: `hist-${fb.id}`,
+          status: "evicted",
+          label: fb.label,
+          source: "История переписки",
+          preview: fb.preview,
+        });
+      }
+    } else {
+      const lastUserWithImgIdx = (() => {
+        for (let i = st.messages.length - 1; i >= 0; i -= 1) {
+          if (st.messages[i].role === "user" && Array.isArray(st.messages[i].images) && st.messages[i].images.length) return i;
+        }
+        return -1;
+      })();
+      const latestTurnFloor = Math.max(0, st.messages.length - 2);
+      for (const fb of fallbackItems) {
+        if (fb.fromMsgIdx >= latestTurnFloor || (lastUserWithImgIdx >= 0 && fb.fromMsgIdx === lastUserWithImgIdx)) {
+          activeImages.push({
+            key: `fb-act-${fb.id}`,
+            status: "active",
+            label: fb.label,
+            source: fb.source,
+            preview: fb.preview,
+          });
+        } else {
+          evictedImages.push({
+            key: `fb-ev-${fb.id}`,
+            status: "evicted",
+            label: fb.label,
+            source: "Предыдущий ход",
+            preview: fb.preview,
+          });
+        }
+      }
+    }
+
+    const totalCount = draftImages.length + activeImages.length + evictedImages.length;
+    if (totalCount === 0 && !si.hasServerReport) {
+      elSessionImages.hidden = true;
+      elSessionImages.innerHTML = "";
+      return;
+    }
+    elSessionImages.hidden = false;
+
+    const allPreviewItems = [...draftImages, ...activeImages, ...evictedImages];
+    const activeTotal = activeImages.length + draftImages.length;
+    const stripSource = (draftImages.length || activeImages.length) ? [...draftImages, ...activeImages] : evictedImages;
+
+    elSessionImages.innerHTML = `
+      <div class="session-images-head">
+        <div class="row" style="gap:6px;">
+          <span>🖼 <b>Картинки в сеансе:</b></span>
+          ${si.visionEnabled
+            ? `<span class="badge ${activeTotal > 0 ? "badge-emerald" : ""}">Активных: ${activeImages.length}${draftImages.length ? ` + ${draftImages.length} к отправке` : ""}</span>`
+            : `<span class="badge badge-red">🚫 Модель отключила vision (0 активных)</span>`}
+          ${evictedImages.length ? `<span class="badge">Скрытых: ${evictedImages.length}</span>` : ""}
+          ${si.hasServerReport ? `<span class="muted" style="font-size:10.5px;">(${esc(si.actorName)} · шаг ${si.step}${si.maxImagesPerStep ? ` · макс. ${si.maxImagesPerStep}/шаг` : ""})</span>` : ""}
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" data-toggle-si-grid>
+          ${si.expanded ? "Свернуть ▴" : `Все (${totalCount}) ▾`}
+        </button>
+      </div>
+      ${!si.expanded && stripSource.length ? `
+        <div class="session-images-strip">
+          ${stripSource.map((it, i) => `
+            <div class="session-img-mini ${it.status === "draft" ? "is-draft" : (it.status === "evicted" ? "is-evicted" : "")}" data-si-open="${esc(it.key)}" title="${esc(`${it.label} — ${it.source}`)}">
+              ${it.preview ? `<img src="${esc(it.preview)}" alt="" />` : `<span>🖼</span>`}
+              <span class="session-img-mini-name">${esc(it.label)}</span>
+              ${it.status === "draft" ? `<span class="session-img-badge session-img-badge-draft">черновик</span>` : (it.status === "evicted" ? `<span class="session-img-badge session-img-badge-evicted">скрыта</span>` : `<span class="session-img-badge session-img-badge-active">в контексте</span>`)}
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+      ${si.expanded ? `
+        <div class="session-img-grid">
+          ${allPreviewItems.length ? allPreviewItems.map((it) => `
+            <div class="session-img-card ${it.status === "active" ? "is-active" : (it.status === "draft" ? "is-draft" : "is-evicted")}">
+              ${it.preview
+                ? `<img class="session-img-card-preview" src="${esc(it.preview)}" alt="${esc(it.label)}" data-si-open="${esc(it.key)}" />`
+                : `<div class="session-img-card-preview row" style="justify-content:center; color:var(--muted); font-size:11px;">Без превью</div>`}
+              <div class="row-between" style="gap:4px;">
+                <span class="session-img-badge ${it.status === "active" ? "session-img-badge-active" : (it.status === "draft" ? "session-img-badge-draft" : "session-img-badge-evicted")}">
+                  ${it.status === "active" ? "● Активна" : (it.status === "draft" ? "К отправке" : "Скрыта")}
+                </span>
+                <div class="row" style="gap:2px;">
+                  ${it.status !== "draft" && it.preview ? `<button type="button" class="btn btn-xs btn-ghost" data-si-reattach="${esc(it.key)}" title="Прикрепить к следующему запросу">↩</button>` : ""}
+                  ${it.status === "draft" ? `<button type="button" class="btn btn-xs btn-ghost text-red" data-si-rm-draft="${it.draftIdx}" title="Убрать из запроса">✕</button>` : ""}
+                </div>
+              </div>
+              <div style="font-size:11px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(it.label)}">${esc(it.label)}</div>
+              <div class="muted" style="font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(it.source)}">${esc(it.source)}</div>
+            </div>
+          `).join("") : `<div class="muted" style="font-size:11px;">Нет картинок в этом сеансе</div>`}
+        </div>
+      ` : ""}
+    `;
+
+    const byKey = new Map(allPreviewItems.map((x) => [x.key, x]));
+    const toggleBtn = elSessionImages.querySelector("[data-toggle-si-grid]");
+    if (toggleBtn) {
+      toggleBtn.onclick = () => {
+        si.expanded = !si.expanded;
+        renderSessionImagesBar();
+      };
+    }
+    elSessionImages.querySelectorAll("[data-si-open]").forEach((el) => {
+      el.onclick = () => {
+        const item = byKey.get(el.getAttribute("data-si-open"));
+        if (!item?.preview) return;
+        openImageModal({
+          src: item.preview,
+          title: item.label,
+          subtitle: item.source,
+          fileName: item.label,
+          onReattach: item.status !== "draft" ? () => reattachSessionImage(item) : null,
+        });
+      };
+    });
+    elSessionImages.querySelectorAll("[data-si-reattach]").forEach((btn) => {
+      btn.onclick = () => {
+        const item = byKey.get(btn.getAttribute("data-si-reattach"));
+        if (item) reattachSessionImage(item);
+      };
+    });
+    elSessionImages.querySelectorAll("[data-si-rm-draft]").forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.getAttribute("data-si-rm-draft"));
+        if (Number.isFinite(idx) && idx >= 0 && idx < st.pendingFiles.length) {
+          st.pendingFiles.splice(idx, 1);
+          renderPendingAtts();
+        }
+      };
+    });
+  }
 
   function renderApprovals() {
     if (!st.approvals.length) {
@@ -534,17 +844,28 @@ export function mountAgentTab(root, ctx) {
           </p>
         </div>
       `;
+      renderSessionImagesBar();
       return;
     }
 
+    captureReasoningScroll(elMsgs, st.reasoningScroll, "data-detail-key");
     const detailOpen = (key, autoOpen) => (st.openDetails.has(key) ? "open" : (autoOpen ? "open" : ""));
 
     elMsgs.innerHTML = st.messages.map((m, msgIdx) => {
       if (m.role === "user") {
+        const uImgs = Array.isArray(m.images) && m.images.length
+          ? `<div class="msg-images">${m.images.map((im, imIdx) => `
+              <div class="msg-img-thumb-wrap" data-ag-view-user-img="${msgIdx}:${imIdx}" title="${esc(im.name || "Открыть изображение")}">
+                <img class="msg-img-thumb" src="${esc(im.preview)}" alt="${esc(im.name || "Вложение")}" />
+                <div class="msg-img-caption">${esc(im.name || "Изображение")}</div>
+              </div>
+            `).join("")}</div>`
+          : "";
         return `
-          <div class="bubble bubble-user">
+          <div class="bubble bubble-user" data-ag-msg="${msgIdx}">
             <div class="bubble-meta"><span>Вы</span></div>
             <div class="md-content">${esc(m.content).replace(/\n/g, "<br/>")}</div>
+            ${uImgs}
           </div>
         `;
       }
@@ -581,7 +902,7 @@ export function mountAgentTab(root, ctx) {
             }).join("")}</div>`
           : "";
         return `
-          <div class="subagent-card">
+          <div class="subagent-card" data-ag-sub="${subIdx}">
             <div class="row-between">
               <div class="row">
                 ${s.color ? `<span class="dot" style="background:${esc(s.color)}"></span>` : ""}
@@ -589,11 +910,11 @@ export function mountAgentTab(root, ctx) {
                 <span class="badge ${badgeCls}">${esc(s.status || "running")}</span>
                 ${isRunning ? '<span class="dot dot-amber dot-pulse"></span>' : ""}
               </div>
-              ${s.statusText ? `<span class="muted" style="font-size:11px;">${esc(s.statusText)}</span>` : ""}
+              <span class="muted" data-ag-sub-status style="font-size:11px;">${s.statusText ? esc(s.statusText) : ""}</span>
             </div>
             ${subReason}
             ${subSteps}
-            ${s.text ? `<div class="mt-2 md-content">${renderMarkdown(s.text)}</div>` : ""}
+            <div class="mt-2 md-content" data-ag-sub-text ${s.text ? "" : 'style="display:none;"'}>${s.text ? renderMarkdown(s.text) : ""}</div>
             ${s.outputSummary && !s.text ? `<div class="mt-2 muted" style="font-size:11.5px;">${esc(s.outputSummary)}</div>` : ""}
             ${s.error ? `<div class="mt-2 text-red" style="font-size:11.5px;">Ошибка: ${esc(s.error)}</div>` : ""}
             ${subFiles}
@@ -609,23 +930,24 @@ export function mountAgentTab(root, ctx) {
              </details>`
           : "";
         return `
-          <div class="overseer-card">
+          <div class="overseer-card" data-ag-ov="${ovIdx}">
             <div class="row-between">
               <strong>👁 Надсмотрщик</strong>
-              <span class="badge badge-amber">${esc(ov.status || "проверка")}</span>
+              <span class="badge badge-amber" data-ag-ov-status>${esc(ov.status || "проверка")}</span>
             </div>
             ${ovReason}
-            ${ov.text || ov.summary ? `<div class="mt-1">${esc(ov.text || ov.summary || "")}</div>` : ""}
+            <div class="mt-1" data-ag-ov-text ${ov.text || ov.summary ? "" : 'style="display:none;"'}>${esc(ov.text || ov.summary || "")}</div>
           </div>
         `;
       }).join("");
-      const actCards = (m.actions || []).map((a) => `
+      const actCards = (m.actions || []).map((a, actIdx) => `
         <div class="action-card">
           <div class="row-between">
             <span>🔧 <b>${esc(a.label || a.type || "действие")}</b></span>
             <span class="badge ${a.ok === false ? "badge-red" : "badge-emerald"}">${a.ok === false ? "ошибка" : "ок"}</span>
           </div>
           ${a.summary ? `<div class="muted mt-1">${esc(a.summary)}</div>` : ""}
+          ${typeof a.preview === "string" && a.preview.startsWith("data:image/") ? `<img class="action-preview-img" src="${esc(a.preview)}" data-ag-view-act-img="${msgIdx}:${actIdx}" alt="${esc(a.label || "Скриншот")}" title="Нажмите, чтобы увеличить" />` : ""}
           ${a.previewUrl ? `<div class="mt-1"><a class="btn btn-xs" target="_blank" href="${esc(withHtQuery(a.previewUrl))}">Открыть превью</a></div>` : ""}
         </div>
       `).join("");
@@ -637,26 +959,51 @@ export function mountAgentTab(root, ctx) {
           }).join("")}</div>`
         : "";
       return `
-        <div class="bubble bubble-assistant ${m.error ? "bubble-error" : ""}">
+        <div class="bubble bubble-assistant ${m.error ? "bubble-error" : ""}" data-ag-msg="${msgIdx}">
           <div class="bubble-meta">
-            <span>🤖 Агент ${m.status ? `· ${esc(m.status)}` : ""}</span>
+            <span>🤖 Агент <span data-ag-status>${m.status ? `· ${esc(m.status)}` : ""}</span></span>
             <span>${m.usage ? `${formatTokens(m.usage.total || m.usage.total_tokens || 0)} ток.` : ""}</span>
           </div>
           ${reasoningHtml}
           ${ovCards}
           ${subCards}
           ${actCards}
-          <div class="md-content mt-1">${renderMarkdown(m.content || (m.streaming ? "Выполняю…" : ""))}</div>
+          <div class="md-content mt-1" data-ag-content>${renderMarkdown(m.content || (m.streaming ? "Выполняю…" : ""))}</div>
           ${filesHtml}
         </div>
       `;
     }).join("");
 
-    elMsgs.querySelectorAll("details[data-detail-key]").forEach((det) => {
-      det.ontoggle = () => {
-        const key = det.getAttribute("data-detail-key");
-        if (det.open) st.openDetails.add(key);
-        else st.openDetails.delete(key);
+    bindAndRestoreReasoningScroll(elMsgs, st.reasoningScroll, "data-detail-key", (key, isOpen) => {
+      if (isOpen) st.openDetails.add(key);
+      else st.openDetails.delete(key);
+    });
+    elMsgs.querySelectorAll("[data-ag-view-user-img]").forEach((el) => {
+      el.onclick = () => {
+        const [mIdx, imIdx] = el.getAttribute("data-ag-view-user-img").split(":").map(Number);
+        const im = st.messages[mIdx]?.images?.[imIdx];
+        if (!im?.preview) return;
+        openImageModal({
+          src: im.preview,
+          title: im.name || "Вложение пользователя",
+          subtitle: "Изображение из сообщения",
+          fileName: im.name || "image.png",
+          onReattach: () => reattachSessionImage({ label: im.name || "Вложение", preview: im.preview }),
+        });
+      };
+    });
+    elMsgs.querySelectorAll("[data-ag-view-act-img]").forEach((el) => {
+      el.onclick = () => {
+        const [mIdx, actIdx] = el.getAttribute("data-ag-view-act-img").split(":").map(Number);
+        const a = st.messages[mIdx]?.actions?.[actIdx];
+        if (!a?.preview) return;
+        openImageModal({
+          src: a.preview,
+          title: a.label || a.tool || "Скриншот действия",
+          subtitle: a.summary || "",
+          fileName: `${a.tool || "screenshot"}.png`,
+          onReattach: () => reattachSessionImage({ label: a.label || a.tool || "screenshot", preview: a.preview }),
+        });
       };
     });
     elMsgs.querySelectorAll("[data-dl-msgfile]").forEach((btn) => {
@@ -685,7 +1032,90 @@ export function mountAgentTab(root, ctx) {
         triggerFileDownload(resolved ? { ...f, sandboxPath: resolved } : f);
       };
     });
-    elMsgs.scrollTop = elMsgs.scrollHeight;
+    if (st.chatScroll.sticky) {
+      elMsgs.scrollTop = elMsgs.scrollHeight;
+    }
+    renderSessionImagesBar();
+  }
+
+  function updateAgentStreamingInPlace(ev, msgIdx, aMsg, extraIdx = -1) {
+    const bubble = elMsgs.querySelector(`[data-ag-msg="${msgIdx}"]`);
+    if (!bubble) return false;
+    let handled = false;
+    if (ev === "status") {
+      const el = bubble.querySelector("[data-ag-status]");
+      if (!el) return false;
+      el.textContent = aMsg.status ? `· ${aMsg.status}` : "";
+      handled = true;
+    } else if (ev === "reasoning") {
+      const rKey = `ag-r-${msgIdx}`;
+      const det = bubble.querySelector(`details[data-detail-key="${rKey}"]`);
+      const body = det?.querySelector(".reasoning-body");
+      const label = det?.querySelector("summary > span");
+      if (!det || !body) return false;
+      if (label) label.textContent = `🧠 Раздумья (${aMsg.reasoning.length} симв.)`;
+      body.textContent = aMsg.reasoning;
+      if (det.open) syncReasoningBodyScroll(body, st.reasoningScroll, rKey);
+      handled = true;
+    } else if (ev === "text") {
+      const el = bubble.querySelector("[data-ag-content]");
+      if (!el) return false;
+      el.innerHTML = renderMarkdown(aMsg.content || (aMsg.streaming ? "Выполняю…" : ""));
+      handled = true;
+    } else if (ev === "subagent_status" && extraIdx >= 0) {
+      const subEl = bubble.querySelector(`[data-ag-sub="${extraIdx}"]`);
+      const el = subEl?.querySelector("[data-ag-sub-status]");
+      if (!el) return false;
+      el.textContent = aMsg.subagents[extraIdx]?.statusText || "";
+      handled = true;
+    } else if (ev === "subagent_reasoning" && extraIdx >= 0) {
+      const srKey = `ag-sub-r-${msgIdx}-${extraIdx}`;
+      const det = bubble.querySelector(`details[data-detail-key="${srKey}"]`);
+      const body = det?.querySelector(".reasoning-body");
+      const label = det?.querySelector("summary > span");
+      const txt = aMsg.subagents[extraIdx]?.reasoning || "";
+      if (!det || !body) return false;
+      if (label) label.textContent = `🧠 Рассуждения субагента (${txt.length} симв.)`;
+      body.textContent = txt;
+      if (det.open) syncReasoningBodyScroll(body, st.reasoningScroll, srKey);
+      handled = true;
+    } else if (ev === "subagent_text" && extraIdx >= 0) {
+      const subEl = bubble.querySelector(`[data-ag-sub="${extraIdx}"]`);
+      const el = subEl?.querySelector("[data-ag-sub-text]");
+      const txt = aMsg.subagents[extraIdx]?.text || "";
+      if (!el) return false;
+      el.style.display = txt ? "" : "none";
+      el.innerHTML = txt ? renderMarkdown(txt) : "";
+      handled = true;
+    } else if (ev === "overseer_reasoning" && extraIdx >= 0) {
+      const ovKey = `ag-ov-r-${msgIdx}-${extraIdx}`;
+      const det = bubble.querySelector(`details[data-detail-key="${ovKey}"]`);
+      const body = det?.querySelector(".reasoning-body");
+      const label = det?.querySelector("summary > span");
+      const txt = aMsg.overseer[extraIdx]?.reasoning || "";
+      if (!det || !body) return false;
+      if (label) label.textContent = `🧠 Раздумья Надсмотрщика (${txt.length} симв.)`;
+      body.textContent = txt;
+      if (det.open) syncReasoningBodyScroll(body, st.reasoningScroll, ovKey);
+      handled = true;
+    } else if (ev === "overseer_status" && extraIdx >= 0) {
+      const ovEl = bubble.querySelector(`[data-ag-ov="${extraIdx}"]`);
+      const stEl = ovEl?.querySelector("[data-ag-ov-status]");
+      const txtEl = ovEl?.querySelector("[data-ag-ov-text]");
+      const ov = aMsg.overseer[extraIdx];
+      if (!ovEl || !stEl || !ov) return false;
+      stEl.textContent = ov.status || "проверка";
+      if (txtEl) {
+        const msg = ov.text || ov.summary || "";
+        txtEl.style.display = msg ? "" : "none";
+        txtEl.textContent = msg;
+      }
+      handled = true;
+    }
+    if (handled && st.chatScroll.sticky) {
+      elMsgs.scrollTop = elMsgs.scrollHeight;
+    }
+    return handled;
   }
 
   function renderConvList() {
@@ -737,7 +1167,14 @@ export function mountAgentTab(root, ctx) {
         if (!ok) return;
         try {
           await apiJson(`/api/agent/conversations/${id}`, { method: "DELETE" });
-          if (st.activeConvId === id) { st.activeConvId = 0; st.messages = []; renderAgentMessages(); }
+          if (st.activeConvId === id) {
+            st.activeConvId = 0;
+            st.messages = [];
+            st.reasoningScroll.clear();
+            st.chatScroll.sticky = true;
+            resetSessionImagesState();
+            renderAgentMessages();
+          }
           await refreshConvs();
           showToast("Чат Агента удалён", "ok");
         } catch (err) {
@@ -840,6 +1277,11 @@ export function mountAgentTab(root, ctx) {
       if (opts.quiet && st.activeConvId === id && prevCount === incoming.length) return;
       st.activeConvId = id;
       st.messages = incoming;
+      if (!opts.quiet) {
+        st.reasoningScroll.clear();
+        st.chatScroll.sticky = true;
+        resetSessionImagesState();
+      }
       renderConvList();
       renderAgentMessages();
     } catch (err) {
@@ -948,10 +1390,16 @@ export function mountAgentTab(root, ctx) {
       note: f.note || "",
       ...(f.preview ? { image: f.preview } : {}),
     }));
+    const userImages = st.pendingFiles
+      .filter((f) => f.kind === "image" && f.preview)
+      .map((f) => ({ name: f.name || "Изображение", preview: f.preview }));
 
-    st.messages.push({ role: "user", content: text || "[Вложения]" });
+    st.chatScroll.sticky = true;
+    st.sessionImages.hasServerReport = false;
+    st.messages.push({ role: "user", content: text || "[Вложения]", ...(userImages.length ? { images: userImages } : {}) });
     const historyToSend = st.messages.map((m) => ({ role: m.role, content: m.content }));
     const aMsg = { role: "assistant", content: "", reasoning: "", actions: [], subagents: [], overseer: [], files: [], streaming: true, status: "запуск…" };
+    const aMsgIdx = st.messages.length;
     st.messages.push(aMsg);
     inp.value = "";
     st.pendingFiles = [];
@@ -1021,12 +1469,19 @@ export function mountAgentTab(root, ctx) {
 
       await consumeSseStream(res, (ev, data) => {
         if (ev === "__keepalive__" || !data) return;
-        if (ev === "status") {
+        let inPlaceOk = false;
+        if (ev === "active_images") {
+          applyActiveImagesEvent(data);
+          return;
+        } else if (ev === "status") {
           aMsg.status = data.message || data.stage || data.text || "";
+          inPlaceOk = updateAgentStreamingInPlace("status", aMsgIdx, aMsg);
         } else if (ev === "reasoning") {
           aMsg.reasoning = typeof data.text === "string" ? data.text : aMsg.reasoning + String(data.delta || "");
+          inPlaceOk = updateAgentStreamingInPlace("reasoning", aMsgIdx, aMsg);
         } else if (ev === "text") {
           aMsg.content = typeof data.text === "string" ? data.text : aMsg.content + String(data.delta || "");
+          inPlaceOk = updateAgentStreamingInPlace("text", aMsgIdx, aMsg);
         } else if (ev === "action") {
           if (data.type === "file") {
             upsertFileEntry(aMsg.files, data);
@@ -1072,13 +1527,17 @@ export function mountAgentTab(root, ctx) {
           }
         } else if (ev === "subagent_status") {
           const card = findSubCard(data);
-          if (card) card.statusText = data.text || data.message || data.stage || "";
+          if (card) {
+            card.statusText = data.text || data.message || data.stage || "";
+            inPlaceOk = updateAgentStreamingInPlace("subagent_status", aMsgIdx, aMsg, aMsg.subagents.indexOf(card));
+          }
         } else if (ev === "subagent_reasoning") {
           const card = findSubCard(data);
           if (card) {
             card.reasoning = typeof data.text === "string"
               ? data.text
               : (card.reasoning || "") + String(data.delta || "");
+            inPlaceOk = updateAgentStreamingInPlace("subagent_reasoning", aMsgIdx, aMsg, aMsg.subagents.indexOf(card));
           }
         } else if (ev === "subagent_text") {
           const card = findSubCard(data);
@@ -1086,6 +1545,7 @@ export function mountAgentTab(root, ctx) {
             card.text = typeof data.text === "string"
               ? data.text
               : (card.text || "") + String(data.delta || "");
+            inPlaceOk = updateAgentStreamingInPlace("subagent_text", aMsgIdx, aMsg, aMsg.subagents.indexOf(card));
           }
         } else if (ev === "subagent_action") {
           const card = findSubCard(data);
@@ -1111,6 +1571,7 @@ export function mountAgentTab(root, ctx) {
           const card = findSubCard(data);
           if (card) {
             card.statusText = data.message || data.reason || "передача задачи";
+            inPlaceOk = updateAgentStreamingInPlace("subagent_status", aMsgIdx, aMsg, aMsg.subagents.indexOf(card));
           }
         } else if (ev === "subagent_done") {
           const card = findSubCard(data);
@@ -1140,16 +1601,21 @@ export function mountAgentTab(root, ctx) {
           if (!ov && aMsg.overseer.length && ev !== "overseer_start") {
             ov = aMsg.overseer[aMsg.overseer.length - 1];
           }
+          let ovCreated = false;
           if (!ov) {
             ov = { subagentRunKey: data.subagentRunKey || "", status: "проверка", reasoning: "", text: "", summary: "" };
             aMsg.overseer.push(ov);
+            ovCreated = true;
           }
+          const ovIdx = aMsg.overseer.indexOf(ov);
           if (ev === "overseer_reasoning") {
             ov.reasoning = typeof data.text === "string" ? data.text : (ov.reasoning || "") + String(data.delta || "");
+            if (!ovCreated) inPlaceOk = updateAgentStreamingInPlace("overseer_reasoning", aMsgIdx, aMsg, ovIdx);
           } else {
             ov.status = ev === "overseer_done" ? (data.verdict || "проверено") : (data.status || "проверка");
             const msgTxt = data.text || data.message || data.reason || data.summary;
             if (msgTxt) ov.text = msgTxt;
+            if (!ovCreated) inPlaceOk = updateAgentStreamingInPlace("overseer_status", aMsgIdx, aMsg, ovIdx);
           }
         } else if (ev === "done") {
           aMsg.status = "готово";
@@ -1162,7 +1628,7 @@ export function mountAgentTab(root, ctx) {
           aMsg.error = true;
           aMsg.content += `\n\nОшибка: ${data.error || data.message || "сбой"}`;
         }
-        renderAgentMessages();
+        if (!inPlaceOk) renderAgentMessages();
       });
     } catch (err) {
       if (err.name !== "AbortError") {
@@ -1221,17 +1687,25 @@ export function mountAgentTab(root, ctx) {
     const host = root.querySelector("#ag-att-chips");
     host.innerHTML = st.pendingFiles.map((f, i) => `
       <span class="att-chip">
-        ${f.preview ? `<img src="${esc(f.preview)}" class="att-thumb" alt="" />` : "📄"}
+        ${f.preview ? `<img src="${esc(f.preview)}" class="att-thumb" data-ag-chip-view="${i}" style="cursor:zoom-in;" alt="" />` : "📄"}
         <span>${esc(f.name)}</span>
         <button type="button" class="btn btn-xs btn-ghost" data-ag-rm-att="${i}">✕</button>
       </span>
     `).join("");
+    host.querySelectorAll("[data-ag-chip-view]").forEach((img) => {
+      img.onclick = () => {
+        const f = st.pendingFiles[Number(img.getAttribute("data-ag-chip-view"))];
+        if (!f?.preview) return;
+        openImageModal({ src: f.preview, title: f.name || "Вложение", subtitle: "Будет отправлено в запросе", fileName: f.name });
+      };
+    });
     host.querySelectorAll("[data-ag-rm-att]").forEach((b) => {
       b.onclick = () => {
         st.pendingFiles.splice(Number(b.getAttribute("data-ag-rm-att")), 1);
         renderPendingAtts();
       };
     });
+    renderSessionImagesBar();
   }
 
   async function addAgentFiles(files) {
@@ -1285,6 +1759,9 @@ export function mountAgentTab(root, ctx) {
     if (chosen === null) return;
     st.activeConvId = 0;
     st.messages = [];
+    st.reasoningScroll.clear();
+    st.chatScroll.sticky = true;
+    resetSessionImagesState();
     await ensureConvId(chosen.trim() || "Новый чат");
     renderAgentMessages();
   };
@@ -2600,24 +3077,48 @@ export function mountAgentTab(root, ctx) {
         });
         await consumeSseStream(res, (ev, d) => {
           if (!d) return;
-          if ((ev === "reasoning" || ev === "subagent_reasoning") && (typeof d.text === "string" || d.delta)) {
+          const isReasonEv = (ev === "reasoning" || ev === "subagent_reasoning") && (typeof d.text === "string" || d.delta);
+          const isTextEv = (ev === "text" || ev === "subagent_text") && (typeof d.text === "string" || d.delta);
+          if (isReasonEv) {
             reply.reasoning = typeof d.text === "string" ? d.text : (reply.reasoning || "") + String(d.delta || "");
           }
-          if ((ev === "text" || ev === "subagent_text") && (typeof d.text === "string" || d.delta)) {
+          if (isTextEv) {
             reply.content = typeof d.text === "string" ? d.text : (reply.content === "…" ? "" : reply.content) + String(d.delta || "");
           }
           if (ev === "done" && d.text && reply.content === "…") reply.content = d.text;
           const dm = host.querySelector("#sa-direct-msgs");
-          if (dm) {
-            dm.innerHTML = st.subMessages.map((m) => `
-              <div class="card-sm">
-                <b>${m.role === "user" ? "Вы" : "Субагент"}:</b>
-                ${m.reasoning ? `<details class="reasoning-box mt-1"><summary class="reasoning-toggle"><span>🧠 Раздумья (${m.reasoning.length})</span></summary><div class="reasoning-body">${esc(m.reasoning)}</div></details>` : ""}
-                <div class="mt-1">${renderMarkdown(m.content || "")}</div>
-              </div>
-            `).join("");
-            dm.scrollTop = dm.scrollHeight;
+          if (!dm) return;
+          const lastIdx = st.subMessages.length - 1;
+          const rKey = `sa-dir-r-${lastIdx}`;
+          if (isReasonEv && !isTextEv) {
+            const det = dm.querySelector(`details[data-sa-dir-key="${rKey}"]`);
+            const body = det?.querySelector(".reasoning-body");
+            const label = det?.querySelector("summary > span");
+            if (det && body) {
+              if (label) label.textContent = `🧠 Раздумья (${reply.reasoning.length})`;
+              body.textContent = reply.reasoning;
+              if (det.open) syncReasoningBodyScroll(body, st.directReasoningScroll, rKey);
+              return;
+            }
           }
+          if (isTextEv && !isReasonEv) {
+            const contentEl = dm.querySelector(`[data-sa-dir-content="${lastIdx}"]`);
+            if (contentEl) {
+              contentEl.innerHTML = renderMarkdown(reply.content || "");
+              return;
+            }
+          }
+          captureReasoningScroll(dm, st.directReasoningScroll, "data-sa-dir-key");
+          const wasAtBottom = (dm.scrollHeight - dm.scrollTop - dm.clientHeight) <= 28;
+          dm.innerHTML = st.subMessages.map((m, idx) => `
+            <div class="card-sm">
+              <b>${m.role === "user" ? "Вы" : "Субагент"}:</b>
+              ${m.reasoning ? `<details class="reasoning-box mt-1" data-sa-dir-key="sa-dir-r-${idx}" ${idx === lastIdx && m.content === "…" ? "open" : ""}><summary class="reasoning-toggle"><span>🧠 Раздумья (${m.reasoning.length})</span></summary><div class="reasoning-body">${esc(m.reasoning)}</div></details>` : ""}
+              <div class="mt-1" data-sa-dir-content="${idx}">${renderMarkdown(m.content || "")}</div>
+            </div>
+          `).join("");
+          bindAndRestoreReasoningScroll(dm, st.directReasoningScroll, "data-sa-dir-key");
+          if (wasAtBottom) dm.scrollTop = dm.scrollHeight;
         });
       } catch (err) {
         showToast(err.message, "error");

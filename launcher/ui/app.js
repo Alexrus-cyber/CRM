@@ -360,6 +360,125 @@ export function promptDialog({
   });
 }
 
+export function openImageModal({
+  src,
+  title = "Просмотр изображения",
+  subtitle = "",
+  fileName = "",
+  onReattach = null,
+} = {}) {
+  if (!src) return;
+  const host = document.getElementById("modal-container") || document.body;
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  const safeName = String(fileName || title || "image.png").replace(/[<>:"/\\|?*]+/g, "_") || "image.png";
+  backdrop.innerHTML = `
+    <div class="modal-card img-modal-card" role="dialog" aria-modal="true">
+      <div class="row-between">
+        <div>
+          <h3 class="modal-title" style="margin:0;">${esc(title)}</h3>
+          ${subtitle ? `<div class="muted" style="font-size:11px; margin-top:2px;">${esc(subtitle)}</div>` : ""}
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" data-img-close title="Закрыть">✕</button>
+      </div>
+      <img class="img-modal-stage" src="${esc(src)}" alt="${esc(title)}" />
+      <div class="modal-actions">
+        ${typeof onReattach === "function" ? `<button type="button" class="btn btn-sm" data-img-reattach>↩ Прикрепить к запросу</button>` : ""}
+        <button type="button" class="btn btn-sm btn-primary" data-img-download>⬇ Скачать</button>
+        <button type="button" class="btn btn-sm" data-img-close-btn>Закрыть</button>
+      </div>
+    </div>
+  `;
+  const cleanup = () => {
+    document.removeEventListener("keydown", onKey);
+    backdrop.remove();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); cleanup(); }
+  };
+  backdrop.onclick = (ev) => {
+    if (ev.target === backdrop) cleanup();
+  };
+  backdrop.querySelector("[data-img-close]").onclick = cleanup;
+  backdrop.querySelector("[data-img-close-btn]").onclick = cleanup;
+  backdrop.querySelector("[data-img-download]").onclick = () => {
+    if (String(src).startsWith("data:")) {
+      downloadFile({ data: src, name: safeName });
+    } else {
+      downloadFile({ url: src, name: safeName });
+    }
+  };
+  const reattachBtn = backdrop.querySelector("[data-img-reattach]");
+  if (reattachBtn && typeof onReattach === "function") {
+    reattachBtn.onclick = () => {
+      onReattach();
+      cleanup();
+    };
+  }
+  document.addEventListener("keydown", onKey);
+  host.appendChild(backdrop);
+}
+
+export function captureReasoningScroll(container, scrollMap, keyAttr = "data-detail-key") {
+  if (!container || !scrollMap) return;
+  container.querySelectorAll(`details[${keyAttr}]`).forEach((det) => {
+    const key = det.getAttribute(keyAttr);
+    const body = det.querySelector(".reasoning-body");
+    if (!key || !body || !det.open) return;
+    const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+    const prev = scrollMap.get(key);
+    if (maxScroll <= 2) {
+      scrollMap.set(key, { sticky: prev ? prev.sticky : true, scrollTop: body.scrollTop });
+    } else {
+      const atBottom = (maxScroll - body.scrollTop) <= 24;
+      scrollMap.set(key, { sticky: atBottom, scrollTop: body.scrollTop });
+    }
+  });
+}
+
+export function syncReasoningBodyScroll(bodyEl, scrollMap, key) {
+  if (!bodyEl || !scrollMap || !key) return;
+  const saved = scrollMap.get(key);
+  if (!saved || saved.sticky) {
+    bodyEl.scrollTop = bodyEl.scrollHeight;
+    scrollMap.set(key, { sticky: true, scrollTop: bodyEl.scrollTop });
+  }
+}
+
+export function bindAndRestoreReasoningScroll(container, scrollMap, keyAttr = "data-detail-key", onToggleKey = null) {
+  if (!container || !scrollMap) return;
+  container.querySelectorAll(`details[${keyAttr}]`).forEach((det) => {
+    const key = det.getAttribute(keyAttr);
+    const body = det.querySelector(".reasoning-body");
+    if (!key) return;
+    if (body) {
+      body.onscroll = () => {
+        const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+        const atBottom = maxScroll <= 2 || (maxScroll - body.scrollTop) <= 24;
+        scrollMap.set(key, { sticky: atBottom, scrollTop: body.scrollTop });
+      };
+      const saved = scrollMap.get(key);
+      if (!saved || saved.sticky) {
+        body.scrollTop = body.scrollHeight;
+        scrollMap.set(key, { sticky: true, scrollTop: body.scrollTop });
+      } else {
+        body.scrollTop = Math.min(saved.scrollTop, Math.max(0, body.scrollHeight - body.clientHeight));
+      }
+    }
+    det.ontoggle = () => {
+      if (typeof onToggleKey === "function") onToggleKey(key, det.open);
+      if (det.open && body) {
+        const saved = scrollMap.get(key);
+        if (!saved || saved.sticky) {
+          body.scrollTop = body.scrollHeight;
+        } else {
+          body.scrollTop = Math.min(saved.scrollTop, Math.max(0, body.scrollHeight - body.clientHeight));
+        }
+      }
+    };
+  });
+}
+
 export function formatDateTime(iso) {
   if (!iso) return "";
   try {
