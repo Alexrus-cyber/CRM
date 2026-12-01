@@ -154,6 +154,7 @@ TIMEOUT = _env_int("AGENT_TIMEOUT", 180, minimum=5)
 HEADER_TIMEOUT = _env_int("AGENT_HEADER_TIMEOUT", 120, minimum=2)
 SSE_WRITE_TIMEOUT = _env_int("AGENT_SSE_WRITE_TIMEOUT", 30, minimum=5)
 APPROVAL_TIMEOUT = _env_int("AGENT_APPROVAL_TIMEOUT", 600, minimum=10)
+CAPTCHA_TIMEOUT = _env_int("AGENT_CAPTCHA_TIMEOUT", 1200, minimum=30, maximum=3600)
 AGENT_HTTP_TOKEN = (
     _LAUNCHER_SECRETS.get("AGENT_HTTP_TOKEN") or os.environ.get("AGENT_HTTP_TOKEN", "")
 ).strip()
@@ -239,6 +240,8 @@ MAX_RAG_CHARS = 2_000_000
 
 PENDING_APPROVALS: Dict[str, Dict[str, Any]] = {}
 APPROVAL_LOCK = threading.Lock()
+PENDING_CAPTCHAS: Dict[str, Dict[str, Any]] = {}
+CAPTCHA_LOCK = threading.Lock()
 _ORIG_URLOPEN = urllib.request.urlopen
 _MODEL_CONN_TLS = threading.local()
 
@@ -491,6 +494,10 @@ SYSTEM_PROMPT = """Ты — умный ИИ-агент внутри CRM (Nova CR
      «Полные инструменты» (`full`) — разрешено; «Урезанные» (`restricted`, по умолчанию) — запрещено.
    - когда пользователь просит «зайди на проект и посмотри, что не так, какие анимации не работают,
      почему не нажимается кнопка / ломается вёрстка» — используй `browse_project` интерактивно шаг за шагом;
+   - CAPTCHA и антибот-проверки никогда не решай автоматически, не отключай и не обходи через OCR, код, API,
+     подмену cookies или сторонние сервисы. BrowserInspector при обнаружении такой проверки приостанавливает
+     запуск и открывает пользователю ручное управление той же вкладкой; продолжай только после того, как
+     пользователь сам пройдёт проверку и браузер подтвердит, что challenge больше не отображается;
    - как только получил нужные результаты осмотра и дальнейшие действия в браузере не требуются, не делай
      лишних повторных проверок: закрой вкладку (`browse_project(action="close")` или `close_after=true` на
      последнем шаге) и сразу переходи к итоговому ответу пользователю.
@@ -1872,11 +1879,17 @@ def run_tool(
     run_state: Optional[Dict[str, Any]] = None,
     on_status: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
+    captcha_fn: Optional[Any] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Выполнить инструмент с учётом Sandbox, уровня доверия и Надсмотрщика безопасности."""
     args = args or {}
     events: List[Dict[str, Any]] = []
     trust = normalize_trust(trust_level)
+    if callable(captcha_fn):
+        if isinstance(tester_ctx, dict):
+            tester_ctx.setdefault("captcha_fn", captcha_fn)
+        if isinstance(subagent_ctx, dict):
+            subagent_ctx.setdefault("captcha_fn", captcha_fn)
 
     caller_kind_raw = str((caller_info or {}).get("agentKind") or "").strip().lower()
     is_subagent_caller = bool(caller_kind_raw == "subagent" or subagent_state is not None)
@@ -2040,6 +2053,7 @@ def run_tool(
                 tester_run_key=run_key,
                 on_status=on_status,
                 cancel_check=cancel_check,
+                captcha_fn=captcha_fn,
             )
         except qa_tools.QaToolError as error:
             raise AgentError(str(error), trace=getattr(error, "trace", None)) from error
@@ -2385,14 +2399,15 @@ def run_tool(
         owns_mgr = browser_manager is None
         mgr = browser_manager or browser_inspector.BrowserSessionManager(sandbox_root=sandbox_root)
         try:
-            return browser_inspector.execute_browse_action(
-                mgr,
-                args,
-                trust_level=("full" if overseer_approved else trust),
-                approval_fn=effective_approval_fn,
-                on_status=on_status,
-                cancel_check=cancel_check,
-            )
+            browser_kwargs: Dict[str, Any] = {
+                "trust_level": ("full" if overseer_approved else trust),
+                "approval_fn": effective_approval_fn,
+                "on_status": on_status,
+                "cancel_check": cancel_check,
+            }
+            if callable(captcha_fn):
+                browser_kwargs["captcha_fn"] = captcha_fn
+            return browser_inspector.execute_browse_action(mgr, args, **browser_kwargs)
         except (browser_inspector.BrowserError, sandbox_mod.SandboxError) as error:
             raise AgentError(str(error), trace=getattr(error, "trace", None)) from error
         finally:
@@ -5032,6 +5047,7 @@ def run_tester_session(
                             run_state=tester_run_state,
                             on_status=_on_tester_tool_status,
                             cancel_check=cancel_check if callable(cancel_check) else None,
+                            captcha_fn=ctx.get("captcha_fn"),
                         )
                     except AgentError as error:
                         t_failed = True
@@ -7005,6 +7021,7 @@ def run_subagent_session(
                         run_state=sub_run_state,
                         on_status=_on_sub_tool_status,
                         cancel_check=cancel_check,
+                        captcha_fn=ctx.get("captcha_fn"),
                     )
                 except AgentError as error:
                     t_failed = True
@@ -8367,6 +8384,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
             return
 
+        if route == "/captcha/action":
+            self._handle_captcha_action()
+            return
+
         if route == "/coach":
             body = self._read_json()
             if not body:
@@ -8596,6 +8617,183 @@ class Handler(BaseHTTPRequestHandler):
             stop_ev.set()
             th.join(timeout=0.5)
             self._keepalive_depth = 0
+
+    def await_human_captcha(
+        self,
+        challenge: Dict[str, Any],
+        screenshot: str,
+        session: browser_inspector.BrowserSession,
+        session_id: str,
+    ) -> Dict[str, Any]:
+        """Приостанавливает прогон и отдаёт управление пользователю в той же вкладке браузера."""
+        owner_user_id = int(getattr(self, "_owner_user_id", 0) or 0)
+        if owner_user_id <= 0:
+            return {"completed": False, "note": "Не удалось подтвердить владельца пользовательской сессии"}
+        if not session.is_alive():
+            return {"completed": False, "note": "Сессия браузера завершилась"}
+
+        challenge_id = secrets.token_urlsafe(30)
+        event = threading.Event()
+        entry: Dict[str, Any] = {
+            "event": event,
+            "result": None,
+            "owner_user_id": owner_user_id,
+            "session": session,
+            "session_id": str(session_id or "default")[:80],
+            "action_lock": threading.Lock(),
+            "created_at": time.monotonic(),
+            "expires_at": time.monotonic() + CAPTCHA_TIMEOUT,
+        }
+        with CAPTCHA_LOCK:
+            # Удаляем только старые orphan-записи; активные ожидания обслуживаются своим потоком.
+            now = time.monotonic()
+            for old_id, old_entry in list(PENDING_CAPTCHAS.items()):
+                if float(old_entry.get("expires_at") or 0) <= now:
+                    PENDING_CAPTCHAS.pop(old_id, None)
+            if len(PENDING_CAPTCHAS) >= 8:
+                return {"completed": False, "note": "Слишком много активных ручных проверок CAPTCHA"}
+            PENDING_CAPTCHAS[challenge_id] = entry
+
+        viewport = challenge.get("viewport") if isinstance(challenge.get("viewport"), dict) else {}
+        payload = {
+            "challengeId": challenge_id,
+            "provider": str(challenge.get("provider") or "проверка безопасности сайта")[:100],
+            "title": str(challenge.get("title") or "Сайту нужна ручная проверка")[:160],
+            "url": str(challenge.get("url") or session.current_url or "")[:1200],
+            "viewport": {
+                "width": max(320, min(2560, int(viewport.get("width") or session.width or 1440))),
+                "height": max(320, min(2000, int(viewport.get("height") or session.height or 900))),
+            },
+            "screenshot": screenshot,
+            "instructions": "Пройдите CAPTCHA вручную в снимке браузера. Агент не решает и не обходит проверку автоматически.",
+            "expiresInSeconds": CAPTCHA_TIMEOUT,
+        }
+        try:
+            self.write(sse(payload, "captcha_required"))
+            self.write(sse({"text": "Ожидаю, пока вы вручную пройдёте CAPTCHA в браузерной сессии…"}, "status"))
+            while time.monotonic() < float(entry["expires_at"]):
+                if getattr(self, "_client_disconnected", False):
+                    return {"completed": False, "note": "Клиент закрыл соединение"}
+                if event.wait(timeout=1.0):
+                    result = entry.get("result")
+                    return dict(result) if isinstance(result, dict) else {"completed": False, "note": "Проверка отменена"}
+                if not self._try_write_keepalive(b": keepalive\n\n"):
+                    return {"completed": False, "note": "Клиент закрыл соединение"}
+            return {"completed": False, "note": "Истекло время ожидания ручного прохождения CAPTCHA"}
+        finally:
+            with CAPTCHA_LOCK:
+                if PENDING_CAPTCHAS.get(challenge_id) is entry:
+                    PENDING_CAPTCHAS.pop(challenge_id, None)
+
+    def _handle_captcha_action(self) -> None:
+        body = self._read_json()
+        if not body:
+            self._json(400, {"error": "Некорректный JSON"})
+            return
+        challenge_id = str(body.get("challengeId") or "").strip()
+        action = str(body.get("action") or "").strip().lower()
+        try:
+            owner_user_id = int(body.get("ownerUserId") or 0)
+        except (TypeError, ValueError):
+            owner_user_id = 0
+        if not challenge_id or len(challenge_id) > 100:
+            self._json(400, {"error": "Не указан challengeId"})
+            return
+        if owner_user_id <= 0:
+            self._json(401, {"error": "Не подтверждён пользователь CAPTCHA-сессии"})
+            return
+        with CAPTCHA_LOCK:
+            entry = PENDING_CAPTCHAS.get(challenge_id)
+        if not entry:
+            self._json(404, {"error": "CAPTCHA-сессия не найдена или уже завершена"})
+            return
+        if owner_user_id != int(entry.get("owner_user_id") or 0):
+            self._json(403, {"error": "Нет доступа к этой CAPTCHA-сессии"})
+            return
+        if entry.get("event").is_set():
+            self._json(410, {"error": "CAPTCHA-сессия уже завершена"})
+            return
+        if time.monotonic() >= float(entry.get("expires_at") or 0):
+            entry["result"] = {"completed": False, "note": "Истекло время ожидания CAPTCHA"}
+            entry["event"].set()
+            self._json(410, {"error": "Истекло время ожидания CAPTCHA"})
+            return
+
+        session = entry.get("session")
+        if not isinstance(session, browser_inspector.BrowserSession) or not session.is_alive():
+            entry["result"] = {"completed": False, "note": "Сессия браузера завершилась"}
+            entry["event"].set()
+            self._json(410, {"error": "Сессия браузера завершилась"})
+            return
+
+        allowed_actions = {"refresh", "click", "type", "key", "scroll", "complete", "cancel"}
+        if action not in allowed_actions:
+            self._json(400, {"error": "Доступны только ручные действия refresh, click, type, key, scroll, complete и cancel"})
+            return
+
+        lock = entry.get("action_lock")
+        if lock is None or not hasattr(lock, "acquire") or not lock.acquire(timeout=5.0):
+            self._json(409, {"error": "Браузер занят другим действием, повторите попытку"})
+            return
+        try:
+            if action == "cancel":
+                entry["result"] = {"completed": False, "note": "Пользователь отменил ручное прохождение CAPTCHA"}
+                entry["event"].set()
+                self._json(200, {"ok": True, "cancelled": True})
+                return
+
+            if action == "complete":
+                time.sleep(0.65)
+                challenge = session.detect_human_challenge()
+                if challenge.get("required"):
+                    view = session.manual_view()
+                    self._json(200, {
+                        "ok": True,
+                        "completed": False,
+                        "challengeDetected": True,
+                        "message": "Проверка всё ещё видна. Завершите её в браузере и повторите проверку.",
+                        **view,
+                    })
+                    return
+                entry["result"] = {"completed": True, "note": "Пользователь вручную прошёл проверку"}
+                entry["event"].set()
+                self._json(200, {"ok": True, "completed": True, "message": "Проверка пройдена вручную. Агент продолжает работу."})
+                return
+
+            if action != "refresh":
+                # Не принимаем ввод после успешного challenge — пользователь должен подтвердить продолжение.
+                current = session.detect_human_challenge()
+                if not current.get("required"):
+                    self._json(200, {
+                        "ok": True,
+                        "completed": False,
+                        "challengeDetected": False,
+                        "canContinue": True,
+                        "message": "Проверка больше не обнаруживается. Нажмите «Проверить и продолжить».",
+                        **session.manual_view(),
+                    })
+                    return
+                session.dispatch_manual_action(body)
+                time.sleep(0.12)
+
+            current = session.detect_human_challenge()
+            view = session.manual_view()
+            self._json(200, {
+                "ok": True,
+                "completed": False,
+                "challengeDetected": bool(current.get("required")),
+                "canContinue": not bool(current.get("required")),
+                "message": "" if current.get("required") else "Проверка больше не обнаруживается. Нажмите «Проверить и продолжить».",
+                "provider": str(current.get("provider") or ""),
+                **view,
+            })
+        except browser_inspector.BrowserError as error:
+            self._json(400, {"error": str(error)})
+        except Exception as error:  # noqa: BLE001
+            log(f"сбой ручного CAPTCHA-действия: {traceback.format_exc()}")
+            self._json(500, {"error": f"Не удалось выполнить действие в браузере: {error}"})
+        finally:
+            lock.release()
 
     def await_website_approval(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         approval_id = str(payload.get("approvalId") or uuid.uuid4().hex)
@@ -9539,6 +9737,7 @@ class Handler(BaseHTTPRequestHandler):
                                 run_state=run_state,
                                 on_status=_on_tool_status,
                                 cancel_check=_is_disconnected,
+                                captcha_fn=self.await_human_captcha,
                             )
                     except AgentError as error:
                         tool_failed = True

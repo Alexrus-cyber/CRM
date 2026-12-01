@@ -24,6 +24,7 @@ import {
   uploadFilesToRag,
   withHtQuery,
 } from "/app.js";
+import { samePersistedAgentMessage, shouldPreserveTrailingAssistantDraft } from "./history_sync.js";
 
 const TOOL_PROFILES = [
   ["full", "Полный профиль (код, bash, файлы, браузер)"],
@@ -63,6 +64,9 @@ export function mountAgentTab(root, ctx) {
     streaming: false,
     abortCtrl: null,
     approvals: [],
+    captcha: null,
+    captchaBusy: false,
+    captchaMessage: "",
     sessionImages: {
       expanded: false,
       hasServerReport: false,
@@ -215,6 +219,7 @@ export function mountAgentTab(root, ctx) {
             </div>
             <div class="chat-box">
               <div id="ag-messages" class="chat-messages"></div>
+              <div id="ag-captcha-host" style="padding:0 12px;"></div>
               <div id="ag-approvals-host" style="padding:0 12px;"></div>
               <div id="ag-session-images-bar" class="session-images-bar" hidden></div>
               <div id="ag-composer" class="composer">
@@ -453,6 +458,7 @@ export function mountAgentTab(root, ctx) {
   // ---- Чаты Агента ----
   const elMsgs = root.querySelector("#ag-messages");
   const elApprovals = root.querySelector("#ag-approvals-host");
+  const elCaptcha = root.querySelector("#ag-captcha-host");
   const elSessionImages = root.querySelector("#ag-session-images-bar");
 
   if (elMsgs) {
@@ -789,6 +795,107 @@ export function mountAgentTab(root, ctx) {
         }
       };
     });
+  }
+
+  function renderCaptcha() {
+    const challenge = st.captcha;
+    if (!challenge) {
+      elCaptcha.innerHTML = "";
+      return;
+    }
+    const shot = String(challenge.screenshot || "");
+    const vp = challenge.viewport || { width: 1440, height: 900 };
+    elCaptcha.innerHTML = `
+      <div class="card-sm" style="margin:8px 0;border:1px solid rgba(245,158,11,.45);background:rgba(120,53,15,.14);">
+        <div class="row-between" style="gap:8px;align-items:flex-start;">
+          <div style="min-width:0;">
+            <div class="row" style="font-weight:600;color:#fbbf24;">🛡 Агент ждёт: пройдите CAPTCHA вручную</div>
+            <div class="muted" style="font-size:11px;margin-top:4px;">${esc(challenge.provider || "Проверка безопасности сайта")}. Агент не решает CAPTCHA автоматически и не обходит проверку.</div>
+            <div class="muted mono" style="font-size:10px;margin-top:3px;overflow-wrap:anywhere;">${esc(challenge.url || "")}</div>
+          </div>
+          <button type="button" class="btn btn-xs" data-captcha-refresh ${st.captchaBusy ? "disabled" : ""}>↻ Обновить экран</button>
+        </div>
+        ${shot.startsWith("data:image/")
+          ? `<img data-captcha-image src="${esc(shot)}" alt="Снимок CAPTCHA" draggable="false" style="display:block;width:auto;max-width:100%;height:auto;max-height:55vh;object-fit:contain;margin:10px auto 0;border-radius:8px;background:#111;cursor:crosshair;" />`
+          : `<div class="muted" style="padding:20px;text-align:center;">Снимок страницы недоступен. Обновите экран или отмените ожидание.</div>`}
+        <div class="muted" style="font-size:10px;margin-top:4px;">Нажмите на снимок в нужной точке: клик будет отправлен в ту же вкладку браузера.</div>
+        <div class="row" style="margin-top:8px;flex-wrap:wrap;">
+          <input class="input input-sm" data-captcha-text maxlength="1000" placeholder="Текст для ручного ввода на странице" style="min-width:180px;flex:1;" />
+          <button type="button" class="btn btn-xs" data-captcha-type ${st.captchaBusy ? "disabled" : ""}>⌨ Ввести</button>
+          <select class="select select-sm" data-captcha-key style="max-width:130px;">
+            ${["Enter", "Tab", "Escape", "Space", "Backspace", "Delete", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End", "PageDown", "PageUp"].map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join("")}
+          </select>
+          <button type="button" class="btn btn-xs" data-captcha-press ${st.captchaBusy ? "disabled" : ""}>Нажать</button>
+          <button type="button" class="btn btn-xs" data-captcha-scroll="-600" ${st.captchaBusy ? "disabled" : ""}>↑</button>
+          <button type="button" class="btn btn-xs" data-captcha-scroll="600" ${st.captchaBusy ? "disabled" : ""}>↓</button>
+        </div>
+        ${st.captchaMessage ? `<div class="muted" role="status" style="font-size:11px;margin-top:8px;color:#fcd34d;">${esc(st.captchaMessage)}</div>` : ""}
+        <div class="row" style="margin-top:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-emerald" data-captcha-complete ${st.captchaBusy ? "disabled" : ""}>✓ Проверить и продолжить</button>
+          <button type="button" class="btn btn-sm btn-danger" data-captcha-cancel ${st.captchaBusy ? "disabled" : ""}>✕ Отменить ожидание</button>
+          <span class="muted" style="font-size:10px;margin-left:auto;">CAPTCHA выполняется человеком</span>
+        </div>
+      </div>
+    `;
+
+    const send = async (action, extra = {}) => {
+      if (st.captchaBusy || !st.captcha?.challengeId) return;
+      st.captchaBusy = true;
+      st.captchaMessage = "";
+      renderCaptcha();
+      try {
+        const result = await apiJson("/api/ai/agent/captcha", {
+          method: "POST",
+          body: JSON.stringify({ challengeId: challenge.challengeId, action, ...extra }),
+        });
+        if (result.completed || result.cancelled) {
+          st.captcha = null;
+          st.captchaMessage = "";
+          showToast(result.cancelled ? "Ожидание CAPTCHA отменено" : "Проверка пройдена вручную — Агент продолжает", result.cancelled ? "info" : "ok");
+          renderCaptcha();
+          return;
+        }
+        if (result.screenshot) st.captcha.screenshot = result.screenshot;
+        if (result.viewport) st.captcha.viewport = result.viewport;
+        if (result.url) st.captcha.url = result.url;
+        st.captchaMessage = result.message || "Экран обновлён.";
+      } catch (err) {
+        st.captchaMessage = err.message || "Не удалось связаться с CAPTCHA-сессией";
+      } finally {
+        st.captchaBusy = false;
+        renderCaptcha();
+      }
+    };
+
+    const img = elCaptcha.querySelector("[data-captcha-image]");
+    if (img) {
+      img.onclick = (event) => {
+        const bounds = img.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return;
+        const x = Math.round(((event.clientX - bounds.left) / bounds.width) * Number(vp.width || 1440));
+        const y = Math.round(((event.clientY - bounds.top) / bounds.height) * Number(vp.height || 900));
+        send("click", { x, y });
+      };
+    }
+    elCaptcha.querySelector("[data-captcha-refresh]").onclick = () => send("refresh");
+    elCaptcha.querySelector("[data-captcha-type]").onclick = () => {
+      const input = elCaptcha.querySelector("[data-captcha-text]");
+      const text = input?.value || "";
+      if (!text.trim()) return;
+      send("type", { text });
+    };
+    elCaptcha.querySelector("[data-captcha-text]").onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        elCaptcha.querySelector("[data-captcha-type]").click();
+      }
+    };
+    elCaptcha.querySelector("[data-captcha-press]").onclick = () => send("key", { key: elCaptcha.querySelector("[data-captcha-key]").value });
+    elCaptcha.querySelectorAll("[data-captcha-scroll]").forEach((button) => {
+      button.onclick = () => send("scroll", { deltaY: Number(button.getAttribute("data-captcha-scroll")) });
+    });
+    elCaptcha.querySelector("[data-captcha-complete]").onclick = () => send("complete");
+    elCaptcha.querySelector("[data-captcha-cancel]").onclick = () => send("cancel");
   }
 
   function resolveSandboxPathForFile(f) {
@@ -1228,7 +1335,10 @@ export function mountAgentTab(root, ctx) {
         prevActive &&
         (prevActive.messagesCount !== nextActive.messagesCount || prevActive.updatedAt !== nextActive.updatedAt)
       ) {
-        await loadConv(st.activeConvId, { quiet: true });
+        await loadConv(st.activeConvId, {
+          quiet: true,
+          preserveAssistantDraft: Boolean(opts.preserveAssistantDraft),
+        });
       }
     } catch {
       /* ignore */
@@ -1238,12 +1348,14 @@ export function mountAgentTab(root, ctx) {
   async function loadConv(id, opts = {}) {
     try {
       const res = await apiJson(`/api/agent/conversations/${id}`);
-      const prevCount = st.messages.length;
-      const incoming = (res.messages || []).map((m) => {
+      const previous = st.messages;
+      let incoming = (res.messages || []).map((m) => {
         let acts = [];
         try { acts = typeof m.actions === "string" ? JSON.parse(m.actions || "[]") : (Array.isArray(m.actions) ? m.actions : []); } catch {}
         let fls = [];
         try { fls = typeof m.files === "string" ? JSON.parse(m.files || "[]") : (Array.isArray(m.files) ? m.files : []); } catch {}
+        let atts = [];
+        try { atts = typeof m.attachments === "string" ? JSON.parse(m.attachments || "[]") : (Array.isArray(m.attachments) ? m.attachments : []); } catch {}
         const subagents = [];
         const visibleActs = [];
         for (const a of acts) {
@@ -1265,18 +1377,52 @@ export function mountAgentTab(root, ctx) {
           }
         }
         return {
+          id: Number(m.id || 0),
           role: m.role,
           content: m.content || "",
           reasoning: m.reasoning || "",
+          attachments: atts,
           actions: visibleActs,
           subagents,
           files: fls,
           error: Boolean(m.error),
         };
       });
-      if (opts.quiet && st.activeConvId === id && prevCount === incoming.length) return;
+      if (shouldPreserveTrailingAssistantDraft(
+        previous,
+        incoming,
+        Boolean(opts.preserveAssistantDraft && st.activeConvId === id),
+      )) {
+        // Если поток оборвался раньше сохранения, не стираем локальный ответ/действия;
+        // следующая сверка подменит их финальной записью из CRM.
+        incoming = [...incoming, ...previous.slice(incoming.length)];
+      }
+      if (
+        opts.quiet &&
+        st.activeConvId === id &&
+        previous.length === incoming.length &&
+        incoming.every((message, index) => samePersistedAgentMessage(previous[index], message))
+      ) {
+        return;
+      }
       st.activeConvId = id;
-      st.messages = incoming;
+      st.messages = incoming.map((message, index) => {
+        const old = previous[index];
+        if (!old || old.role !== message.role || old.content !== message.content) return message;
+        const mergedActions = message.actions.map((action, actionIndex) => {
+          const oldAction = old.actions?.[actionIndex];
+          return oldAction && action && typeof action === "object"
+            ? { ...oldAction, ...action, ...(oldAction.preview ? { preview: oldAction.preview } : {}) }
+            : action;
+        });
+        return {
+          ...old,
+          ...message,
+          actions: mergedActions,
+          ...(old.images ? { images: old.images } : {}),
+          ...(old.pendingImages ? { pendingImages: old.pendingImages } : {}),
+        };
+      });
       if (!opts.quiet) {
         st.reasoningScroll.clear();
         st.chatScroll.sticky = true;
@@ -1499,6 +1645,22 @@ export function mountAgentTab(root, ctx) {
               scheduleRefreshSandbox();
             }
           }
+        } else if (ev === "captcha_required") {
+          const vp = data.viewport && typeof data.viewport === "object" ? data.viewport : {};
+          st.captcha = {
+            challengeId: String(data.challengeId || ""),
+            provider: String(data.provider || "Проверка безопасности сайта"),
+            title: String(data.title || "Сайту нужна ручная проверка"),
+            url: String(data.url || ""),
+            screenshot: String(data.screenshot || ""),
+            viewport: {
+              width: Math.max(320, Number(vp.width || 1440) || 1440),
+              height: Math.max(320, Number(vp.height || 900) || 900),
+            },
+            expiresInSeconds: Number(data.expiresInSeconds || 0) || 0,
+          };
+          st.captchaMessage = "";
+          renderCaptcha();
         } else if (ev === "approval_required") {
           st.approvals.push(data);
           renderApprovals();
@@ -1640,6 +1802,12 @@ export function mountAgentTab(root, ctx) {
       aMsg.streaming = false;
       st.streaming = false;
       st.abortCtrl = null;
+      if (st.captcha) {
+        st.captcha = null;
+        st.captchaBusy = false;
+        st.captchaMessage = "";
+        renderCaptcha();
+      }
       root.querySelector("#ag-send-btn").style.display = "";
       root.querySelector("#ag-stop-stream-btn").style.display = "none";
       await refreshSandbox();
@@ -1664,20 +1832,29 @@ export function mountAgentTab(root, ctx) {
         size: Number(f.size || 0) || 0,
         ...(f.sandboxPath ? { sandboxPath: f.sandboxPath } : {}),
       }));
+      let assistantSaved = false;
       if (aMsg.content || cleanActsForDb.length || cleanFilesForDb.length) {
-        apiJson(`/api/agent/conversations/${convId}/messages`, {
-          method: "POST",
-          body: JSON.stringify({
-            role: "assistant",
-            content: aMsg.content || "[Выполнено]",
-            reasoning: aMsg.reasoning,
-            actions: cleanActsForDb,
-            files: cleanFilesForDb,
-            error: aMsg.error ? aMsg.content : undefined,
-          }),
-        }).catch(() => {});
+        try {
+          await apiJson(`/api/agent/conversations/${convId}/messages`, {
+            method: "POST",
+            body: JSON.stringify({
+              role: "assistant",
+              content: aMsg.content || "[Выполнено]",
+              reasoning: aMsg.reasoning,
+              actions: cleanActsForDb,
+              files: cleanFilesForDb,
+              error: aMsg.error ? aMsg.content : undefined,
+            }),
+          });
+          assistantSaved = true;
+        } catch {
+          /* оставляем живой ответ в интерфейсе и повторим чтение истории фоном */
+        }
       }
-      refreshConvs();
+      await refreshConvs({ background: true, syncActive: true, preserveAssistantDraft: !assistantSaved });
+      if (st.activeConvId === convId) {
+        await loadConv(convId, { quiet: true, preserveAssistantDraft: !assistantSaved });
+      }
       if (aMsg.subagents.length) refreshSubagents();
       apiJson("/api/ai/agent").then(renderAgentHealth).catch(() => {});
     }

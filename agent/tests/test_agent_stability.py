@@ -757,7 +757,17 @@ class BrowserInspectorStabilityTests(unittest.TestCase):
                 }
             return {"choices": [{"message": {"role": "assistant", "content": "Готово, страница проверена."}}]}
 
-        def fake_execute_browse(mgr, args, *, trust_level="verified", approval_fn=None, on_status=None, cancel_check=None):
+        def fake_execute_browse(
+            mgr,
+            args,
+            *,
+            trust_level="verified",
+            approval_fn=None,
+            on_status=None,
+            cancel_check=None,
+            captcha_fn=None,
+        ):
+            self.assertTrue(callable(captcha_fn))
             if on_status:
                 on_status("Запускаю headless-браузер…")
                 on_status("Открываю страницу http://127.0.0.1:8123…")

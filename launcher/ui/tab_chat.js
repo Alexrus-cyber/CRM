@@ -19,6 +19,7 @@ import {
   syncReasoningBodyScroll,
   uploadFilesToRag,
 } from "/app.js";
+import { samePersistedChatMessage, shouldPreserveTrailingAssistantDraft } from "./history_sync.js";
 
 export function mountChatTab(root, ctx) {
   const bootState = ctx.getState();
@@ -630,6 +631,9 @@ export function mountChatTab(root, ctx) {
       const usageLine = !isUser && m.usage
         ? `<span>${formatTokens(m.usage.total)} ток.${m.ragHits ? ` · RAG: ${m.ragHits}` : ""}</span>`
         : "";
+      const errorHtml = !isUser && m.error && m.errorMessage
+        ? `<div class="chat-stream-error" role="alert">⚠ ${esc(m.errorMessage)}</div>`
+        : "";
       return `
         <div class="bubble ${isUser ? "bubble-user" : "bubble-assistant"} ${m.error ? "bubble-error" : ""}" data-msg-idx="${idx}">
           <div class="bubble-meta">
@@ -637,6 +641,7 @@ export function mountChatTab(root, ctx) {
             <span>${usageLine}</span>
           </div>
           ${reasoningHtml}
+          ${errorHtml}
           <div class="md-content" data-chat-content>${isUser ? esc(m.text).replace(/\n/g, "<br/>") : renderMarkdown(m.text || (m.streaming ? "…" : ""))}</div>
           ${uImgs}
           ${attHtml}
@@ -703,7 +708,10 @@ export function mountChatTab(root, ctx) {
           prevActive &&
           (prevActive.tokensTotal !== nextActive.tokensTotal || prevActive.updatedAt !== nextActive.updatedAt)
         ) {
-          await loadChat(st.activeChatId, { quiet: true });
+          await loadChat(st.activeChatId, {
+            quiet: true,
+            preserveAssistantDraft: Boolean(opts.preserveAssistantDraft),
+          });
         }
       }
     } catch (err) {
@@ -714,11 +722,12 @@ export function mountChatTab(root, ctx) {
   async function loadChat(id, opts = {}) {
     try {
       const res = await apiJson(`/api/ai/chats/${id}`);
-      const prevCount = st.messages.length;
-      const incoming = (res.messages || []).map((m) => {
+      const previous = st.messages;
+      let incoming = (res.messages || []).map((m) => {
         let atts = [];
         try { atts = typeof m.attachments === "string" ? JSON.parse(m.attachments || "[]") : (m.attachments || []); } catch {}
         return {
+          id: Number(m.id || 0),
           role: m.role,
           text: m.content || "",
           reasoning: m.reasoning || "",
@@ -726,11 +735,36 @@ export function mountChatTab(root, ctx) {
           usage: m.tokens ? { total: m.tokens, prompt: m.promptTokens || 0, completion: m.completionTokens || 0 } : null,
         };
       });
-      if (opts.quiet && st.activeChatId === id && prevCount === incoming.length) {
+      if (shouldPreserveTrailingAssistantDraft(
+        previous,
+        incoming,
+        Boolean(opts.preserveAssistantDraft && st.activeChatId === id),
+      )) {
+        // При оборванном SSE сохраняем локальный ход, если сервер ещё не успел
+        // зафиксировать ответ. Следующая сверка заменит его, когда запись появится в БД.
+        incoming = [...incoming, ...previous.slice(incoming.length)];
+      }
+      if (
+        opts.quiet &&
+        st.activeChatId === id &&
+        previous.length === incoming.length &&
+        incoming.every((message, index) => samePersistedChatMessage(previous[index], message))
+      ) {
         return;
       }
       st.activeChatId = id;
-      st.messages = incoming;
+      st.messages = incoming.map((message, index) => {
+        const old = previous[index];
+        if (!old || old.role !== message.role || old.text !== message.text) return message;
+        // Превью картинок и исходное мультимодальное содержимое живут только в клиенте.
+        return {
+          ...old,
+          ...message,
+          ...(old.images ? { images: old.images } : {}),
+          ...(old.rawContent !== undefined ? { rawContent: old.rawContent } : {}),
+          ...(old.baseText !== undefined ? { baseText: old.baseText } : {}),
+        };
+      });
       if (!opts.quiet) {
         st.reasoningScroll.clear();
         st.chatScroll.sticky = true;
@@ -858,14 +892,32 @@ export function mountChatTab(root, ctx) {
     st.abortCtrl = new AbortController();
     elSend.style.display = "none";
     elStop.style.display = "";
+    let requestChatId = st.activeChatId || 0;
+    let receivedDone = false;
+    let assistantPersisted = false;
+    let streamErrorReported = false;
 
     try {
+      // Создаём чат до запроса, чтобы после обрыва SSE можно было перечитать его ответ из CRM
+      // даже если финальный кадр с chat.id не дошёл до приложения.
+      if (!requestChatId) {
+        const created = await apiJson("/api/ai/chats", { method: "POST", body: "{}" });
+        requestChatId = Number(created.chat?.id || 0);
+        if (!requestChatId) throw new Error("CRM не вернула ID нового чата");
+        st.activeChatId = requestChatId;
+        if (created.chat) {
+          st.chats = [created.chat, ...st.chats.filter((chat) => chat.id !== requestChatId)];
+          renderChatList();
+        }
+        renderMessages();
+      }
+
       const res = await apiFetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: st.abortCtrl.signal,
         body: JSON.stringify({
-          chatId: st.activeChatId || 0,
+          chatId: requestChatId,
           messages: historyToSend,
           params: st.params,
           ragFolderId: st.selectedRagId || 0,
@@ -882,8 +934,17 @@ export function mountChatTab(root, ctx) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `HTTP ${res.status}`);
       }
-      await consumeSseStream(res, (_ev, data) => {
+      await consumeSseStream(res, (event, data) => {
         if (!data || typeof data !== "object") return;
+        if (event === "error" || data.error) {
+          const errorMessage = String(data.error || data.message || "поток завершился с ошибкой");
+          assistantMsg.error = true;
+          assistantMsg.errorMessage = errorMessage;
+          streamErrorReported = true;
+          showToast(errorMessage, "error");
+          renderMessages();
+          return;
+        }
         const hasDelta = Boolean(data.delta);
         const hasReasoning = Boolean(data.reasoning);
         if (hasDelta) assistantMsg.text += String(data.delta);
@@ -891,6 +952,8 @@ export function mountChatTab(root, ctx) {
         if (data.usage) assistantMsg.usage = data.usage;
         if (data.ragHits) assistantMsg.ragHits = data.ragHits;
         if (data.done) {
+          receivedDone = true;
+          assistantPersisted = Boolean(data.assistantPersisted);
           if (data.chat?.id) st.activeChatId = data.chat.id;
           if (data.monthly) {
             st.monthlyUsed = data.monthly.used;
@@ -906,11 +969,29 @@ export function mountChatTab(root, ctx) {
         }
         renderMessages();
       });
+      if (!receivedDone && !st.abortCtrl.signal.aborted) {
+        const errorMessage = "Поток ответа завершился без финального события. Ответ может быть неполным.";
+        assistantMsg.error = true;
+        assistantMsg.errorMessage = errorMessage;
+        if (!streamErrorReported) showToast(errorMessage, "error");
+        streamErrorReported = true;
+        renderMessages();
+      } else if (receivedDone && !assistantPersisted && !assistantMsg.error && !st.abortCtrl.signal.aborted) {
+        const errorMessage = assistantMsg.text.trim()
+          ? "Ответ получен, но CRM не подтвердила его сохранение. Он пока оставлен в этом чате."
+          : "Модель завершила поток без текстового ответа.";
+        assistantMsg.error = true;
+        assistantMsg.errorMessage = errorMessage;
+        showToast(errorMessage, "error");
+        streamErrorReported = true;
+        renderMessages();
+      }
     } catch (err) {
       if (err.name !== "AbortError") {
         assistantMsg.error = true;
-        assistantMsg.text = assistantMsg.text || `Ошибка: ${err.message}`;
-        showToast(err.message, "error");
+        assistantMsg.errorMessage = String(err?.message || err || "Ошибка ответа агента");
+        streamErrorReported = true;
+        showToast(assistantMsg.errorMessage, "error");
       }
     } finally {
       assistantMsg.streaming = false;
@@ -919,7 +1000,25 @@ export function mountChatTab(root, ctx) {
       elSend.style.display = "";
       elStop.style.display = "none";
       renderMessages();
-      await refreshChats();
+
+      const syncChatId = requestChatId || st.activeChatId;
+      const preserveAssistantDraft = !assistantPersisted;
+      await refreshChats({
+        background: true,
+        syncActive: true,
+        preserveAssistantDraft,
+      });
+      if (syncChatId > 0 && st.activeChatId === syncChatId) {
+        const retries = assistantPersisted ? [0] : [0, 500, 1500];
+        for (const delayMs of retries) {
+          if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (st.activeChatId !== syncChatId) break;
+          await loadChat(syncChatId, {
+            quiet: true,
+            preserveAssistantDraft,
+          });
+        }
+      }
     }
   }
 

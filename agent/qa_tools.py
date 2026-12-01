@@ -832,6 +832,7 @@ def run_qa_tool(
     tester_run_key: str = "",
     on_status: Optional[Callable[[str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    captcha_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Выполняет один QA-инструмент Тестировщика."""
     args = args or {}
@@ -1168,14 +1169,15 @@ def run_qa_tool(
                     if url:
                         open_args["url"] = url
                 try:
-                    txt, evs = browser_inspector.execute_browse_action(
-                        mgr,
-                        open_args,
-                        trust_level=trust,
-                        approval_fn=approval_fn,
-                        on_status=on_status,
-                        cancel_check=cancel_check,
-                    )
+                    browser_kwargs: Dict[str, Any] = {
+                        "trust_level": trust,
+                        "approval_fn": approval_fn,
+                        "on_status": on_status,
+                        "cancel_check": cancel_check,
+                    }
+                    if callable(captcha_fn):
+                        browser_kwargs["captcha_fn"] = captcha_fn
+                    txt, evs = browser_inspector.execute_browse_action(mgr, open_args, **browser_kwargs)
                 except (browser_inspector.BrowserError, sandbox_mod.SandboxError) as err:
                     msg = str(err)
                     err_trace = list(getattr(err, "trace", None) or [])

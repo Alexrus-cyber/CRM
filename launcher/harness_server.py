@@ -1169,6 +1169,9 @@ class HarnessServer:
         if path == "/api/ai/agent/approve" and method == "POST":
             self._api_agent_approve(handler)
             return
+        if path == "/api/ai/agent/captcha" and method == "POST":
+            self._api_agent_captcha(handler)
+            return
         if path.startswith("/api/ai/agent/sandbox"):
             self._api_agent_sandbox(handler, path, query)
             return
@@ -4115,6 +4118,52 @@ class HarnessServer:
             handler._send_json(503, {"error": "Локальный Агент недоступен"})  # type: ignore[attr-defined]
             return
         handler._send_json(st, data)  # type: ignore[attr-defined]
+
+    def _api_agent_captcha(self, handler: BaseHTTPRequestHandler) -> None:
+        raw = handler._read_body()  # type: ignore[attr-defined]
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            handler._send_json(400, {"error": "Некорректный JSON"})  # type: ignore[attr-defined]
+            return
+        if not isinstance(body, dict):
+            handler._send_json(400, {"error": "Некорректный JSON"})  # type: ignore[attr-defined]
+            return
+        action = str(body.get("action") or "").strip().lower()
+        if action not in {"refresh", "click", "type", "key", "scroll", "complete", "cancel"}:
+            handler._send_json(400, {"error": "Недопустимое действие CAPTCHA"})  # type: ignore[attr-defined]
+            return
+        prof_user = crm_client.profile_user(self.settings.crm_profile)
+        try:
+            owner_id = int(prof_user.get("id") or 0)
+        except (TypeError, ValueError):
+            owner_id = 0
+        if owner_id <= 0:
+            handler._send_json(401, {"error": "Не удалось подтвердить пользователя CRM"})  # type: ignore[attr-defined]
+            return
+        payload: Dict[str, Any] = {
+            "challengeId": str(body.get("challengeId") or "").strip(),
+            "action": action,
+            "ownerUserId": owner_id,
+        }
+        for key in ("x", "y", "deltaY", "text", "key"):
+            if key in body:
+                payload[key] = body[key]
+
+        headers = {"Content-Type": "application/json"}
+        if self._agent_http_token:
+            headers["Authorization"] = f"Bearer {self._agent_http_token}"
+        status, result = _http_json_local(
+            "POST",
+            f"http://127.0.0.1:{self._agent_port}/captcha/action",
+            headers=headers,
+            body=payload,
+            timeout=20.0,
+        )
+        if status == 0:
+            handler._send_json(503, {"error": "Локальная CAPTCHA-сессия Агента недоступна"})  # type: ignore[attr-defined]
+            return
+        handler._send_json(status, result)  # type: ignore[attr-defined]
 
     def _serve_local_sandbox_preview(self, handler: BaseHTTPRequestHandler, method: str, sandbox_root: Path, tail: str) -> None:
         sb_mod = self._load_sandbox_module()

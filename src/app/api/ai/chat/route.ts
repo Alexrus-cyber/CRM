@@ -28,6 +28,7 @@ import {
 import { checkApiRateLimit, extractClientIp, rateLimitErrorResponse } from "@/lib/rateLimit";
 import { assertSafeAiUrl, safeAiFetch } from "@/lib/ssrf";
 import { readJsonWithByteLimit } from "@/lib/validation";
+import { readAiChatSseStream } from "@/lib/aiChatSse";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -541,6 +542,7 @@ export async function POST(req: Request) {
       reasoningDowngraded,
       chat: null as (AiChatRow & { tokensLeft: number | null; tokensLimit: number | null }) | null,
       monthly: { used: 0, limit: policy.monthlyTokens, left: null as number | null },
+      assistantPersisted: false,
     };
     try {
       if (userMessage.trim() || attachmentsJson !== "[]") {
@@ -556,6 +558,7 @@ export async function POST(req: Request) {
           promptTokens: prompt,
           completionTokens: completion,
         });
+        summary.assistantPersisted = true;
       }
       if (chat && chat.title === "Новый чат" && userMessage.trim()) {
         await renameAiChat(me.id, chatId, userMessage.trim().slice(0, 60));
@@ -669,52 +672,42 @@ export async function POST(req: Request) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const reader = upstream.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
       const push = (payload: unknown) =>
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
       let answer = "";
       let thinking = "";
       let usage: UsageTotals | null = null;
+      let upstreamReportedError = false;
       let recorded = false;
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let index = buffer.indexOf("\n");
-          while (index !== -1) {
-            const line = buffer.slice(0, index).trim();
-            buffer = buffer.slice(index + 1);
-            index = buffer.indexOf("\n");
-            if (!line || line.startsWith(":")) continue;
-            if (!line.startsWith("data:")) continue;
-            const payload = line.slice(5).trim();
-            if (payload === "[DONE]") continue;
-            try {
-              const chunk = JSON.parse(payload) as UpstreamChunk;
-              const delta = readDelta(chunk);
-              if (delta) {
-                answer += delta;
-                push({ delta });
-              }
-              const reason = readReasoning(chunk);
-              if (reason) {
-                thinking += reason;
-                push({ reasoning: reason });
-              }
-              if (chunk.usage && (chunk.usage.prompt_tokens || chunk.usage.completion_tokens)) {
-                usage = {
-                  prompt: chunk.usage.prompt_tokens ?? 0,
-                  completion: chunk.usage.completion_tokens ?? 0,
-                  total: chunk.usage.total_tokens ?? 0,
-                };
-                push({ usage });
-              }
-            } catch {
-              /* служебные строки локальных серверов пропускаем */
-            }
+        const result = await readAiChatSseStream(reader, (chunk) => {
+          const delta = readDelta(chunk);
+          if (delta) {
+            answer += delta;
+            push({ delta });
           }
+          const reason = readReasoning(chunk);
+          if (reason) {
+            thinking += reason;
+            push({ reasoning: reason });
+          }
+          if (chunk.usage && (chunk.usage.prompt_tokens || chunk.usage.completion_tokens)) {
+            usage = {
+              prompt: chunk.usage.prompt_tokens ?? 0,
+              completion: chunk.usage.completion_tokens ?? 0,
+              total: chunk.usage.total_tokens ?? 0,
+            };
+            push({ usage });
+          }
+          if (chunk.error?.message) {
+            upstreamReportedError = true;
+            push({ error: `Локальный сервер модели: ${chunk.error.message}` });
+          }
+        });
+        if (!result.completed && !upstreamReportedError) {
+          push({
+            error: "Поток ответа от модели завершился без сигнала окончания. Ответ может быть неполным.",
+          });
         }
         recorded = true;
         push({ done: true, ragHits, ragFull, ...(await finishTurn(answer, thinking, usage)) });
