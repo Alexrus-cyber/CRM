@@ -1,4 +1,5 @@
 import { mountChatTab } from "/tab_chat.js";
+import { mountTeamTab } from "/tab_team.js";
 import { mountAgentTab } from "/tab_agent.js";
 import { mountOperatorTab } from "/tab_operator.js";
 import { mountLimitsTab } from "/tab_limits.js";
@@ -694,6 +695,9 @@ const appState = {
   boot: null,
   activeTab: "chat",
   eventsSource: null,
+  messageNotificationCleanup: null,
+  messageNotificationTimer: null,
+  switchTab: null,
   reconnectTimer: null,
   autoPollTimer: null,
   focusHandler: null,
@@ -1166,6 +1170,109 @@ function renderLogin(state) {
   };
 }
 
+function openTeamConversationFromNotification(chat) {
+  if (typeof window !== "undefined") {
+    try { window.focus(); } catch {}
+  }
+  const switchTab = appState.switchTab;
+  if (typeof switchTab === "function") switchTab("team");
+  const teamApi = appState.tabsApi.team;
+  if (!teamApi || typeof teamApi.openConversation !== "function") return;
+  teamApi.openConversation({
+    roomId: Number(chat.roomId) || 0,
+    peerId: chat.recipientId !== null && chat.recipientId !== undefined ? Number(chat.senderId) || 0 : 0,
+  });
+}
+
+function showDesktopMessageNotification(chat) {
+  const title = chat.roomName ? `${chat.senderName || "Новое сообщение"} · ${chat.roomName}` : (chat.senderName || "Новое сообщение");
+  const body = String(chat.preview || "Новое сообщение").slice(0, 180);
+  const hidden = document.hidden || !document.hasFocus();
+  const inTeamTab = appState.activeTab === "team";
+  if (hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+    try {
+      const notification = new Notification(title, { body, tag: `crm-chat-${chat.messageId}` });
+      notification.onclick = () => {
+        try { notification.close(); } catch {}
+        openTeamConversationFromNotification(chat);
+      };
+      setTimeout(() => { try { notification.close(); } catch {} }, 9000);
+      return;
+    } catch {
+      /* некоторые WebView-движки блокируют браузерные системные уведомления */
+    }
+  }
+  if (!hidden && !inTeamTab) {
+    showToast(`${title}: ${body}`, "info");
+  }
+}
+
+function startDesktopMessageNotifications() {
+  if (appState.messageNotificationCleanup) {
+    try { appState.messageNotificationCleanup(); } catch {}
+    appState.messageNotificationCleanup = null;
+  }
+  if (appState.messageNotificationTimer) {
+    clearInterval(appState.messageNotificationTimer);
+    appState.messageNotificationTimer = null;
+  }
+  const userId = Number(appState.boot?.profile?.user?.id) || 0;
+  if (!userId || !appState.boot?.authenticated) return;
+  let cursor = 0;
+  let baselineReady = false;
+  const queued = [];
+  const seen = new Set();
+  const display = (chat) => {
+    const id = Number(chat?.messageId ?? chat?.id) || 0;
+    if (!id || seen.has(id) || Number(chat.senderId) === userId) return;
+    seen.add(id);
+    if (seen.size > 300) seen.delete(seen.values().next().value);
+    cursor = Math.max(cursor, id);
+    showDesktopMessageNotification({
+      ...chat,
+      messageId: id,
+      senderName: chat.senderName || "Новое сообщение",
+      preview: chat.preview || chat.content || "Новое сообщение",
+    });
+  };
+  const unsubscribe = subscribeAppEvents((event) => {
+    if (event?.scope !== "chat" || !event.chat) return;
+    if (!baselineReady) queued.push(event.chat);
+    else display(event.chat);
+  });
+  appState.messageNotificationCleanup = unsubscribe;
+  const baseline = async () => {
+    try {
+      const data = await apiJson("/api/chat/notifications?after=0");
+      cursor = Math.max(cursor, Number(data.lastId) || 0);
+      baselineReady = true;
+      for (const event of queued.splice(0)) {
+        const eventId = Number(event.messageId) || 0;
+        if (eventId > cursor) display(event);
+        else if (eventId) seen.add(eventId);
+      }
+    } catch {
+      baselineReady = true;
+      for (const event of queued.splice(0)) display(event);
+    }
+  };
+  void baseline();
+  const poll = async () => {
+    if (!baselineReady) return;
+    try {
+      const data = await apiJson(`/api/chat/notifications?after=${cursor}`);
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      for (const message of messages) display(message);
+      const newestVisibleMessage = messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
+      // Endpoint batches at most five rows; do not jump past the rest of a backlog.
+      cursor = Math.max(cursor, newestVisibleMessage || Number(data.lastId) || 0);
+    } catch {
+      /* SSE remains the primary channel; retry quietly on the next tick */
+    }
+  };
+  appState.messageNotificationTimer = setInterval(poll, 20000);
+}
+
 function startEventsStream() {
   if (appState.eventsSource) {
     try { appState.eventsSource.close(); } catch {}
@@ -1208,6 +1315,7 @@ function renderMain(state) {
 
   const tabs = [
     { id: "chat", label: "💬 Чат с моделью", hint: "Диалог с моделью, файлы, картинки, RAG, режимы раздумий" },
+    { id: "team", label: "👥 Команда и чат", hint: "Сотрудники, личные переписки, группы, общий чат и боты" },
   ];
   if (agentAllowed) {
     tabs.push({ id: "agent", label: "🤖 Агент", hint: "Агент с инструментами, песочница, субагенты и Надсмотрщик" });
@@ -1228,7 +1336,7 @@ function renderMain(state) {
         <div class="header-title-wrap">
           <div class="logo-box">✦</div>
           <div>
-            <h1 class="header-title">Чат с ИИ · Desktop Harness</h1>
+            <h1 class="header-title">CRM · Команда и ИИ</h1>
             <p class="header-subtitle">
               Независимое приложение · БД сайта: <span class="mono">${esc(state.crmUrl)}</span> ·
               <b>${esc(user.name || "")}</b> (${esc(user.roleLabel || user.role || "")})
@@ -1285,6 +1393,7 @@ function renderMain(state) {
     }).catch(() => {});
     refreshActiveTab({ reason: "tab" });
   };
+  appState.switchTab = switchTab;
 
   document.querySelectorAll("[data-main-tab]").forEach((btn) => {
     btn.onclick = () => switchTab(btn.getAttribute("data-main-tab"));
@@ -1311,6 +1420,8 @@ function renderMain(state) {
   };
 
   document.getElementById("btn-logout").onclick = async () => {
+    if (appState.messageNotificationCleanup) { try { appState.messageNotificationCleanup(); } catch {} appState.messageNotificationCleanup = null; }
+    if (appState.messageNotificationTimer) { clearInterval(appState.messageNotificationTimer); appState.messageNotificationTimer = null; }
     if (appState.eventsSource) {
       try { appState.eventsSource.close(); } catch {}
       appState.eventsSource = null;
@@ -1343,6 +1454,7 @@ function renderMain(state) {
 
   appState.tabsApi = {};
   appState.tabsApi.chat = mountChatTab(document.getElementById("panel-chat"), ctx);
+  appState.tabsApi.team = mountTeamTab(document.getElementById("panel-team"), ctx);
   if (agentAllowed) {
     appState.tabsApi.agent = mountAgentTab(document.getElementById("panel-agent"), ctx);
   }
@@ -1351,6 +1463,7 @@ function renderMain(state) {
   }
   appState.tabsApi.limits = mountLimitsTab(document.getElementById("panel-limits"), ctx);
 
+  startDesktopMessageNotifications();
   startEventsStream();
 
   // Автообновление контента при возврате фокуса, смене видимости и мягком фоновом тике

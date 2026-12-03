@@ -171,6 +171,7 @@ export function mountChatTab(root, ctx) {
                 <select id="chat-reasoning" class="select select-sm">
                   ${reasoningModes.map(([val, lbl]) => `<option value="${esc(val)}">${esc(lbl)}</option>`).join("")}
                 </select>
+                <div id="chat-reasoning-status" class="muted mt-1" style="font-size:9.5px;line-height:1.4;"></div>
               </div>
               <div>
                 <label class="field-label">Бюджет / Контекст (токенов)</label>
@@ -829,6 +830,34 @@ export function mountChatTab(root, ctx) {
     st.params.sendThinkingFlag = Boolean(root.querySelector("#chat-send-thinking-flag").checked);
   }
 
+  function renderSelectedReasoningStatus(serverDowngraded = false) {
+    const status = root.querySelector("#chat-reasoning-status");
+    const modelInput = root.querySelector("#chat-model-input");
+    const reasoningSelect = root.querySelector("#chat-reasoning");
+    if (!status || !reasoningSelect) return;
+    const model = String(modelInput?.value || st.settings.model || "").trim();
+    const selected = reasoningSelect.value || "default";
+    const label = reasoningModes.find(([value]) => value === selected)?.[1] || selected;
+    const allowed = Array.isArray(limits.reasoning) ? limits.reasoning : [];
+    const effective = allowed.length && !allowed.includes(selected)
+      ? (allowed.includes("low") ? "low" : allowed[0])
+      : selected;
+    const effectiveLabel = reasoningModes.find(([value]) => value === effective)?.[1] || effective;
+    const cap = model ? st.capabilitiesByModel[model] : null;
+    const capabilityNote = cap
+      ? cap.supportsReasoning
+        ? `Модель сообщает о поддержке reasoning${Array.isArray(cap.reasoningModes) && cap.reasoningModes.length ? ` (${cap.reasoningModes.join(", ")})` : ""}.`
+        : "Модель не объявила поддержку reasoning; совместимость режима не подтверждена."
+      : model
+        ? "Возможности модели ещё не проверены — нажмите «Список» в поле модели."
+        : "Сначала выберите модель, чтобы проверить её возможности.";
+    const roleNote = effective !== selected
+      ? `Права роли понизят запрос: «${label}» → «${effectiveLabel}».`
+      : `Текущий уровень запроса: «${label}».`;
+    status.textContent = `${model ? `Модель ${model} · ` : ""}${serverDowngraded ? `Сервер применил уровень «${effectiveLabel}».` : roleNote} ${capabilityNote}`;
+    status.classList.toggle("text-amber", Boolean(serverDowngraded || effective !== selected || (cap && !cap.supportsReasoning)));
+  }
+
   async function sendMessage() {
     if (st.streaming) return;
     syncSettingsFromDom();
@@ -959,8 +988,10 @@ export function mountChatTab(root, ctx) {
             st.monthlyUsed = data.monthly.used;
             st.monthlyLimit = data.monthly.limit;
           }
+          st.lastReasoningServerDowngraded = Boolean(data.reasoningDowngraded);
+          renderSelectedReasoningStatus(st.lastReasoningServerDowngraded);
           if (data.reasoningDowngraded) {
-            showToast("Режим раздумий понижен по правилам вашей роли", "info");
+            showToast("CRM применила более низкий уровень раздумий согласно правам вашей роли", "info");
           }
         }
         const onlyStream = (hasDelta || hasReasoning) && !data.usage && !data.done && !data.ragHits;
@@ -1022,6 +1053,17 @@ export function mountChatTab(root, ctx) {
     }
   }
 
+  root.querySelector("#chat-model-input").addEventListener("input", () => {
+    st.lastReasoningServerDowngraded = false;
+    renderSelectedReasoningStatus();
+  });
+  root.querySelector("#chat-reasoning").onchange = () => {
+    syncSettingsFromDom();
+    st.lastReasoningServerDowngraded = false;
+    renderSelectedReasoningStatus();
+  };
+  renderSelectedReasoningStatus();
+
   root.querySelector("#chat-toggle-settings").onclick = () => {
     const p = root.querySelector("#chat-settings-panel");
     st.showSettings = !st.showSettings;
@@ -1034,6 +1076,7 @@ export function mountChatTab(root, ctx) {
     if (preset.base_url) root.querySelector("#chat-base-url").value = preset.base_url;
     if (preset.model) root.querySelector("#chat-model-input").value = preset.model;
     syncSettingsFromDom();
+    renderSelectedReasoningStatus();
   };
 
   root.querySelector("#chat-fetch-models").onclick = async () => {
@@ -1059,11 +1102,12 @@ export function mountChatTab(root, ctx) {
       if (cap) {
         const badges = [
           cap.supportsVision ? "Vision" : "",
-          cap.supportsReasoning ? "Thinking" : "",
+          cap.supportsReasoning ? "Reasoning поддерживается" : "Reasoning не подтверждён",
           cap.contextLength ? `ctx: ${formatTokens(cap.contextLength)}` : "",
         ].filter(Boolean).join(" · ");
         root.querySelector("#chat-model-caps").textContent = badges || "Стандартные возможности";
       }
+      renderSelectedReasoningStatus();
       showToast(`Найдено моделей: ${st.models.length}`, "ok");
     } catch (err) {
       showToast(err.message, "error");

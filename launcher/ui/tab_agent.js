@@ -31,6 +31,27 @@ const TOOL_PROFILES = [
   ["restricted", "Ограниченный профиль (без браузера)"],
 ];
 
+const RUN_STATUS_LABELS = {
+  running: "выполняется",
+  completed: "готово",
+  handoff: "передача",
+  blocked: "заблокирован",
+  error: "ошибка",
+  rotated: "перенос в новый чат",
+  cancelled: "отменён",
+};
+
+const SUBAGENT_PROVIDERS = [
+  ["local", "Локальная (vLLM / llama.cpp / LM Studio)", "http://127.0.0.1:8888/v1", ""],
+  ["openai", "OpenAI API", "https://api.openai.com/v1", "gpt-4o-mini"],
+  ["openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "qwen/qwen2.5-vl-72b-instruct"],
+  ["groq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"],
+  ["deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"],
+  ["together", "Together", "https://api.together.xyz/v1", "Qwen/Qwen2.5-72B-Instruct-Turbo"],
+  ["mistral", "Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"],
+  ["custom", "Свой адрес…", "", ""],
+];
+
 export function mountAgentTab(root, ctx) {
   const bootState = ctx.getState();
   const profile = bootState.profile || {};
@@ -121,9 +142,16 @@ export function mountAgentTab(root, ctx) {
       runs: [],
       conversations: [],
       routingMode: "linear",
-      overseer: { enabled: true, mode: "strict", systemPrompt: "", unlockApi: false, baseUrl: "", model: "", hasApiKey: false, apiKeyHint: "" },
+      overseer: { enabled: true, mode: "strict", systemPrompt: "", unlockApi: false, provider: "local", baseUrl: "", model: "", hasApiKey: false, apiKeyHint: "" },
     },
     editingSubagentId: 0,
+    treeDraftPositions: {},
+    treeDraftOrchestratorPos: null,
+    treeDraftBaseVersion: null,
+    treeDrag: null,
+    treeSuppressClickUntil: 0,
+    treeConflict: null,
+    treeSaving: false,
     selectedSubId: 0,
     activeSubConvId: 0,
     subMessages: [],
@@ -2892,37 +2920,217 @@ export function mountAgentTab(root, ctx) {
     }
   }
 
+  function treeHasDraft() {
+    const subagents = st.subagentsData.subagents || [];
+    const serverOrch = st.subagentsData.orchestratorPos || { x: null, y: null };
+    const draftOrch = st.treeDraftOrchestratorPos;
+    if (draftOrch && ((draftOrch.x ?? null) !== (serverOrch.x ?? null) || (draftOrch.y ?? null) !== (serverOrch.y ?? null))) return true;
+    for (const sub of subagents) {
+      const draft = st.treeDraftPositions[Number(sub.id)];
+      if (!draft) continue;
+      if ((draft.posX ?? null) !== (sub.posX ?? null) || (draft.posY ?? null) !== (sub.posY ?? null)) return true;
+    }
+    return false;
+  }
+
   function renderTreeSvg(subagents) {
-    const active = subagents.filter((s) => s.isActive !== false);
-    if (!active.length) return `<div class="muted">Нет активных субагентов. Создайте или включите субагента ниже.</div>`;
-    const width = Math.max(660, active.length * 165);
-    const height = 210;
-    const cx = width / 2;
-    const nodes = active.map((s, idx) => {
-      const x = ((idx + 1) * width) / (active.length + 1);
-      const y = s.parentSubagentId ? 155 : 115;
-      return { ...s, x, y };
-    });
-    const lines = nodes.map((n) => {
-      const parent = n.parentSubagentId ? nodes.find((p) => p.id === n.parentSubagentId) : null;
-      const sx = parent ? parent.x : cx;
-      const sy = parent ? parent.y + 18 : 44;
-      return `<line x1="${sx}" y1="${sy}" x2="${n.x}" y2="${n.y - 18}" stroke="rgba(124,92,255,0.45)" stroke-width="2" />`;
+    if (!subagents.length) return `<div class="muted">Нет субагентов. Создайте первого помощника, чтобы начать строить дерево.</div>`;
+    const byId = new Map(subagents.map((sub) => [Number(sub.id), sub]));
+    const depthOf = (sub) => {
+      let depth = 0;
+      let parentId = Number(sub.parentSubagentId) || 0;
+      const seen = new Set([Number(sub.id)]);
+      while (parentId && byId.has(parentId) && !seen.has(parentId) && depth < 12) {
+        seen.add(parentId);
+        depth += 1;
+        parentId = Number(byId.get(parentId)?.parentSubagentId) || 0;
+      }
+      return depth;
+    };
+    const tiers = new Map();
+    const rows = subagents.map((sub) => ({ ...sub, _depth: depthOf(sub) }));
+    for (const node of rows) {
+      if (!tiers.has(node._depth)) tiers.set(node._depth, []);
+      tiers.get(node._depth).push(node);
+    }
+    const maxDepth = Math.max(0, ...rows.map((node) => node._depth));
+    const maxRows = Math.max(1, ...[...tiers.values()].map((tier) => tier.length));
+    const baseWidth = Math.max(700, 220 + (maxDepth + 1) * 205);
+    const baseHeight = Math.max(230, 86 + maxRows * 82);
+    const serverOrch = st.subagentsData.orchestratorPos || { x: null, y: null };
+    const draftOrch = st.treeDraftOrchestratorPos;
+    const orch = draftOrch || serverOrch;
+    const rootX = typeof orch?.x === "number" && Number.isFinite(orch.x) ? orch.x : 96;
+    const rootY = typeof orch?.y === "number" && Number.isFinite(orch.y) ? orch.y : baseHeight / 2;
+    const positions = new Map();
+    for (const [depth, tier] of tiers) {
+      tier.forEach((node, index) => {
+        const draft = st.treeDraftPositions[Number(node.id)];
+        const storedX = draft ? draft.posX : node.posX;
+        const storedY = draft ? draft.posY : node.posY;
+        positions.set(Number(node.id), {
+          x: typeof storedX === "number" && Number.isFinite(storedX) ? storedX : 205 + depth * 205,
+          y: typeof storedY === "number" && Number.isFinite(storedY) ? storedY : ((index + 1) * baseHeight) / (tier.length + 1),
+        });
+      });
+    }
+    const allX = [rootX, ...[...positions.values()].map((pos) => pos.x)];
+    const allY = [rootY, ...[...positions.values()].map((pos) => pos.y)];
+    const viewMinX = Math.min(0, ...allX.map((x) => x - 105));
+    const viewMinY = Math.min(0, ...allY.map((y) => y - 75));
+    const viewMaxX = Math.max(baseWidth, ...allX.map((x) => x + 135));
+    const viewMaxY = Math.max(baseHeight, ...allY.map((y) => y + 100));
+    const width = Math.max(1, viewMaxX - viewMinX);
+    const height = Math.max(1, viewMaxY - viewMinY);
+    const lines = rows.map((node) => {
+      const pos = positions.get(Number(node.id));
+      const parent = byId.get(Number(node.parentSubagentId) || 0);
+      const parentPos = parent ? positions.get(Number(parent.id)) : null;
+      const edges = [];
+      if (parentPos) {
+        edges.push(`<path d="M ${parentPos.x + 78} ${parentPos.y} C ${parentPos.x + 130} ${parentPos.y}, ${pos.x - 120} ${pos.y}, ${pos.x - 78} ${pos.y}" fill="none" stroke="${esc(parent.isActive === false || node.isActive === false ? "rgba(148,163,184,.3)" : "rgba(124,92,255,.55)")}" stroke-width="2" />`);
+      }
+      if (!parentPos && node.orchestratorCanCall !== false) {
+        edges.push(`<path d="M ${rootX + 68} ${rootY} C ${rootX + 110} ${rootY}, ${pos.x - 118} ${pos.y}, ${pos.x - 78} ${pos.y}" fill="none" stroke="${esc(node.isActive === false ? "rgba(148,163,184,.3)" : "rgba(124,92,255,.55)")}" stroke-width="2" />`);
+      } else if (parentPos && node.orchestratorCanCall) {
+        edges.push(`<path d="M ${rootX + 68} ${rootY - 3} C ${rootX + 150} ${rootY - 65}, ${pos.x - 120} ${pos.y - 42}, ${pos.x - 78} ${pos.y}" fill="none" stroke="rgba(6,182,212,.28)" stroke-width="1.4" stroke-dasharray="5 5" />`);
+      }
+      return edges.join("");
     }).join("");
-    const boxes = nodes.map((n) => `
-      <g>
-        <rect x="${n.x - 68}" y="${n.y - 18}" width="136" height="36" rx="10" fill="#171720" stroke="${esc(n.color || "#7c5cff")}" stroke-width="1.6" />
-        <text x="${n.x}" y="${n.y + 4}" text-anchor="middle" fill="#f2f2f7" font-size="11.5" font-family="Inter,sans-serif">${esc((n.name || "").slice(0, 18))}</text>
+    const boxes = rows.map((node) => {
+      const pos = positions.get(Number(node.id));
+      const color = /^#[0-9a-f]{6}$/i.test(node.color || "") ? node.color : "#7c5cff";
+      const label = String(node.name || "Субагент").slice(0, 22);
+      const role = String(node.roleTitle || node.slug || "Специализация не задана").slice(0, 27);
+      return `<g class="sa-tree-node" data-tree-edit="${Number(node.id)}" data-tree-drag="${Number(node.id)}" data-x="${pos.x}" data-y="${pos.y}" role="button" tabindex="0" style="cursor:grab;touch-action:none;opacity:${node.isActive === false ? ".58" : "1"}" aria-label="Переместить или редактировать ${esc(node.name)}">
+        <rect x="${pos.x - 78}" y="${pos.y - 29}" width="156" height="58" rx="13" fill="var(--card)" stroke="${esc(color)}" stroke-width="1.7" />
+        <circle cx="${pos.x - 62}" cy="${pos.y - 11}" r="4" fill="${esc(color)}" />
+        <text x="${pos.x - 52}" y="${pos.y - 7}" fill="var(--text)" font-size="11" font-weight="650" font-family="Inter,sans-serif">${esc(label)}</text>
+        <text x="${pos.x - 65}" y="${pos.y + 11}" fill="var(--muted)" font-size="9" font-family="Inter,sans-serif">${esc(role)}</text>
+        <text x="${pos.x + 66}" y="${pos.y + 21}" text-anchor="end" fill="${node.isActive === false ? "#9ca3af" : "#34d399"}" font-size="8" font-family="Inter,sans-serif">${node.isActive === false ? "ВЫКЛ" : node.unlockApi ? "СВОЙ API" : "API ОРК."}</text>
+      </g>`;
+    }).join("");
+    return `<svg id="sa-tree-svg" class="sa-tree-svg" width="${width}" height="${height}" viewBox="${viewMinX} ${viewMinY} ${width} ${height}" role="img" aria-label="Дерево субагентов и Оркестратора">
+      <defs><linearGradient id="sa-orchestrator-gradient" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#6041c7"/></linearGradient></defs>
+      ${lines}
+      <g data-tree-drag="orchestrator" data-x="${rootX}" data-y="${rootY}" role="button" tabindex="0" style="cursor:grab;touch-action:none" aria-label="Переместить Оркестратор">
+        <rect x="${rootX - 68}" y="${rootY - 26}" width="136" height="52" rx="14" fill="url(#sa-orchestrator-gradient)" stroke="rgba(255,255,255,.28)" />
+        <text x="${rootX}" y="${rootY - 2}" text-anchor="middle" fill="#fff" font-size="11" font-weight="700" font-family="Inter,sans-serif">Оркестратор</text>
+        <text x="${rootX}" y="${rootY + 13}" text-anchor="middle" fill="rgba(255,255,255,.78)" font-size="8.5" font-family="Inter,sans-serif">главный Агент</text>
       </g>
-    `).join("");
-    return `
-      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-        ${lines}
-        <rect x="${cx - 76}" y="12" width="152" height="32" rx="10" fill="#7c5cff" />
-        <text x="${cx}" y="32" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600" font-family="Inter,sans-serif">Оркестратор (Агент)</text>
-        ${boxes}
-      </svg>
-    `;
+      ${boxes}
+    </svg>`;
+  }
+
+  function updateTreeSvgOnly() {
+    const current = root.querySelector("#sa-tree-svg");
+    if (!current) return;
+    const template = document.createElement("template");
+    template.innerHTML = renderTreeSvg(st.subagentsData.subagents || []);
+    const next = template.content.querySelector("svg");
+    if (!next) return;
+    for (const attr of ["width", "height", "viewBox", "aria-label"]) {
+      current.setAttribute(attr, next.getAttribute(attr) || "");
+    }
+    current.innerHTML = next.innerHTML;
+  }
+
+  function updateTreeStatus() {
+    const changed = treeHasDraft();
+    const saveButton = root.querySelector("#sa-tree-save");
+    const resetButton = root.querySelector("#sa-tree-reset");
+    if (saveButton) {
+      saveButton.disabled = !changed || st.treeSaving;
+      saveButton.textContent = st.treeSaving ? "Сохраняем…" : "Сохранить дерево";
+    }
+    if (resetButton) resetButton.disabled = !changed || st.treeSaving;
+    const status = root.querySelector("#sa-tree-status");
+    if (!status) return;
+    if (st.treeConflict) {
+      const conflicts = Array.isArray(st.treeConflict.conflicts) ? st.treeConflict.conflicts : [];
+      const names = conflicts.map((item) => `${item.name || `#${item.id}`}: ${item.field}`).join(" · ");
+      status.innerHTML = `<div class="alert-box alert-error" style="display:block"><b>Конфликт дерева.</b> ${esc(st.treeConflict.message || "Дерево изменено в другой вкладке.")}${names ? `<div class="muted mt-1">Изменено: ${esc(names)}</div>` : ""}<div class="row mt-1"><button type="button" id="sa-tree-force" class="btn btn-xs btn-danger">Сохранить принудительно</button><button type="button" id="sa-tree-discard" class="btn btn-xs">Отменить мои правки</button></div></div>`;
+      status.querySelector("#sa-tree-force").onclick = () => { void saveSubagentsTree(true); };
+      status.querySelector("#sa-tree-discard").onclick = () => {
+        st.treeDraftPositions = {};
+        st.treeDraftOrchestratorPos = null;
+        st.treeDraftBaseVersion = null;
+        st.treeConflict = null;
+        updateTreeSvgOnly();
+        updateTreeStatus();
+      };
+    } else if (changed) {
+      status.innerHTML = `<span class="muted">Есть несохранённые позиции. Перетащите узлы мышью или касанием, затем сохраните дерево.</span>`;
+    } else {
+      status.innerHTML = `<span class="muted">Перетащите узлы, чтобы настроить схему; позиции будут сохранены отдельно от топологии.</span>`;
+    }
+  }
+
+  async function saveSubagentsTree(force = false) {
+    if (st.treeSaving || !treeHasDraft()) return;
+    const subagents = st.subagentsData.subagents || [];
+    const nodes = subagents.map((sub) => {
+      const draft = st.treeDraftPositions[Number(sub.id)];
+      return {
+        id: Number(sub.id),
+        isActive: sub.isActive !== false,
+        parentSubagentId: sub.parentSubagentId ?? null,
+        orchestratorCanCall: sub.orchestratorCanCall !== false,
+        allowedCallees: sub.allowedCallees?.length ? sub.allowedCallees : ["*"],
+        posX: draft ? (draft.posX ?? null) : (sub.posX ?? null),
+        posY: draft ? (draft.posY ?? null) : (sub.posY ?? null),
+      };
+    });
+    const serverOrch = st.subagentsData.orchestratorPos || { x: null, y: null };
+    const orchestratorPos = st.treeDraftOrchestratorPos || serverOrch;
+    const expectedVersion = st.treeDraftBaseVersion ?? st.subagentsData.treeVersion;
+    const body = {
+      nodes,
+      routingMode: st.subagentsData.routingMode === "layered" ? "layered" : "linear",
+      orchestratorPos,
+      ...(expectedVersion && !force ? { expectedVersion } : {}),
+      ...(force ? { force: true } : {}),
+    };
+    st.treeSaving = true;
+    updateTreeStatus();
+    try {
+      const response = await apiFetch("/api/agent/subagents", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 409) {
+        const labels = { isActive: "активность", parentSubagentId: "родитель", orchestratorCanCall: "прямой вызов Оркестратором", allowedCallees: "разрешённые handoff" };
+        const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
+        const details = conflicts.map((item) => `«${item.name || `#${item.id}`}»: ${labels[item.field] || item.field}`).join("; ");
+        const message = `${data.error || "Дерево зависимостей изменено в другой вкладке"}${details ? ` — ${details}` : ""}`;
+        st.treeConflict = { message, conflicts, currentVersion: data.currentVersion || "" };
+        showToast(message, "error");
+        return;
+      }
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      st.treeDraftPositions = {};
+      st.treeDraftOrchestratorPos = null;
+      st.treeDraftBaseVersion = null;
+      st.treeConflict = null;
+      await refreshSubagents();
+      showToast("Позиции и дерево субагентов сохранены", "ok");
+    } catch (err) {
+      showToast(err.message || "Не удалось сохранить дерево", "error");
+    } finally {
+      st.treeSaving = false;
+      updateTreeStatus();
+    }
+  }
+
+  function resetSubagentsTreeLayout() {
+    if (st.treeDraftBaseVersion === null) st.treeDraftBaseVersion = st.subagentsData.treeVersion ?? null;
+    st.treeDraftPositions = Object.fromEntries((st.subagentsData.subagents || []).map((sub) => [Number(sub.id), { posX: null, posY: null }]));
+    st.treeDraftOrchestratorPos = { x: null, y: null };
+    st.treeConflict = null;
+    updateTreeSvgOnly();
+    updateTreeStatus();
   }
 
   function renderSubagentsPanel() {
@@ -2930,7 +3138,10 @@ export function mountAgentTab(root, ctx) {
     const subagents = st.subagentsData.subagents || [];
     const runs = st.subagentsData.runs || [];
     const ov = st.subagentsData.overseer || {};
-    const routingMode = st.subagentsData.routingMode || "linear";
+    const routingMode = st.subagentsData.routingMode === "layered" ? "layered" : "linear";
+    const limits = st.subagentsData.limits || {};
+    const activeSubagentsCount = subagents.filter((s) => s.isActive !== false).length;
+    const totalRunTokens = runs.reduce((sum, run) => sum + Math.max(0, Number(run.totalTokens) || 0), 0);
     const editing = st.editingSubagentId ? subagents.find((s) => s.id === st.editingSubagentId) : null;
     const fallbackBanner = st.subagentsData?.localFallback
       ? `<div class="alert-box mb-2" style="display:block; border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.08); color:var(--text);">
@@ -2940,13 +3151,27 @@ export function mountAgentTab(root, ctx) {
 
     host.innerHTML = `
       ${fallbackBanner}
+      <div class="card sa-summary-card">
+        <div class="row-between">
+          <div>
+            <div style="font-weight:650;font-size:14px;">🕸 Субагенты и Оркестратор</div>
+            <div class="muted mt-1" style="font-size:10.5px;">Делегирование задач по дереву зависимостей, прямые чаты и контроль действий Агентом-Надсмотрщиком.</div>
+          </div>
+          <div class="row">
+            <span class="badge badge-accent">Активно: ${activeSubagentsCount}/${Number(limits.maxActive) || 10}</span>
+            <span class="badge">В базе: ${subagents.length}/${Number(limits.maxStored) || 50}</span>
+            <span class="badge badge-emerald">Запусков: ${runs.length} · ${esc(formatTokens(totalRunTokens))} ток.</span>
+            <span class="badge ${ov.enabled ? "badge-emerald" : "badge-amber"}">Надсмотрщик: ${ov.enabled ? (ov.mode === "rules_only" ? "правила" : "строгий") : "выкл"}</span>
+          </div>
+        </div>
+      </div>
       <div class="grid-2">
         <!-- Карточка режима маршрутизации и Надсмотрщика -->
         <div class="card">
           <div class="row-between mb-2">
             <div>
-              <div style="font-weight:600; font-size:14px;">👁 Надсмотрщик безопасности</div>
-              <div class="muted" style="font-size:11px;">При снятии галочки сразу выключается в БД без перехватов и уведомлений</div>
+              <div style="font-weight:600; font-size:14px;">🛡 Агент-Надсмотрщик (Guard безопасности)</div>
+              <div class="muted" style="font-size:11px;">Проверяет опасные действия Оркестратора и субагентов; при включении может запросить решение человека.</div>
             </div>
             <span id="ov-badge" class="badge ${ov.enabled ? "badge-amber" : ""}">${ov.enabled ? "Надсмотрщик: вкл" : "Надсмотрщик: выкл"}</span>
           </div>
@@ -2955,16 +3180,15 @@ export function mountAgentTab(root, ctx) {
             <div>
               <label class="field-label">Маршрутизация субагентов</label>
               <select id="sa-routing-mode" class="select select-sm">
-                <option value="linear" ${routingMode === "linear" ? "selected" : ""}>Линейный (Оркестратор → субагенты)</option>
-                <option value="layered" ${routingMode === "layered" ? "selected" : ""}>Иерархический (уровни дерева)</option>
-                <option value="cascade" ${routingMode === "cascade" ? "selected" : ""}>Каскадный (делегирование)</option>
+                <option value="linear" ${routingMode === "linear" ? "selected" : ""}>Линейный — прямой вызов от Оркестратора</option>
+                <option value="layered" ${routingMode === "layered" ? "selected" : ""}>Иерархический — делегирование по уровням дерева</option>
               </select>
             </div>
             <div>
               <label class="field-label">Режим Надсмотрщика</label>
               <select id="ov-mode" class="select select-sm">
-                <option value="strict" ${ov.mode === "strict" ? "selected" : ""}>Строгий (strict)</option>
-                <option value="advisory" ${ov.mode === "advisory" ? "selected" : ""}>Консультативный (advisory)</option>
+                <option value="strict" ${ov.mode === "strict" ? "selected" : ""}>Строгий — правила + ИИ-аудит опасных действий</option>
+                <option value="rules_only" ${ov.mode === "rules_only" ? "selected" : ""}>Только статические правила — без дополнительного запроса к LLM</option>
               </select>
             </div>
           </div>
@@ -2981,10 +3205,14 @@ export function mountAgentTab(root, ctx) {
             <input id="ov-unlock-api" type="checkbox" ${ov.unlockApi ? "checked" : ""} />
             <span>Отдельный API для Надсмотрщика</span>
           </label>
-          <div id="ov-custom-api" class="grid-3 mt-1" style="${ov.unlockApi ? "" : "display:none;"}">
+          <div id="ov-custom-api" class="grid-2 mt-1" style="${ov.unlockApi ? "" : "display:none;"}">
+            <select id="ov-provider" class="select select-sm">
+              ${SUBAGENT_PROVIDERS.map(([id, label]) => `<option value="${id}" ${(ov.provider || "local") === id ? "selected" : ""}>${esc(label)}</option>`).join("")}
+            </select>
+            <input id="ov-model" class="input input-sm" value="${esc(ov.model || "")}" placeholder="Модель Надсмотрщика" />
             <input id="ov-base-url" class="input input-sm" value="${esc(ov.baseUrl || "")}" placeholder="Base URL" />
-            <input id="ov-model" class="input input-sm" value="${esc(ov.model || "")}" placeholder="Модель" />
-            <input id="ov-api-key" type="password" class="input input-sm" placeholder="${ov.hasApiKey ? esc(ov.apiKeyHint) : "API ключ"}" />
+            <input id="ov-api-key" type="password" class="input input-sm" placeholder="${ov.hasApiKey ? `Ключ сохранён (${esc(ov.apiKeyHint || "есть")})` : "API-ключ"}" />
+            ${ov.hasApiKey ? `<label class="row" style="font-size:10.5px;"><input id="ov-clear-api-key" type="checkbox" /> Удалить сохранённый ключ</label>` : ""}
           </div>
 
           <button type="button" id="ov-save-btn" class="btn btn-sm btn-primary mt-2">Сохранить Надсмотрщика</button>
@@ -2994,9 +3222,14 @@ export function mountAgentTab(root, ctx) {
         <div class="card">
           <div class="row-between mb-2">
             <div style="font-weight:600; font-size:14px;">🕸 Дерево подчинённости</div>
-            <button type="button" id="sa-refresh-btn" class="btn btn-xs">↻ Обновить</button>
+            <div class="row">
+              <button type="button" id="sa-tree-reset" class="btn btn-xs">⤢ Автораскладка</button>
+              <button type="button" id="sa-tree-save" class="btn btn-xs btn-primary" disabled>Сохранить дерево</button>
+              <button type="button" id="sa-refresh-btn" class="btn btn-xs">↻ Обновить</button>
+            </div>
           </div>
           <div class="tree-canvas-wrap">${renderTreeSvg(subagents)}</div>
+          <div id="sa-tree-status" class="mt-1" style="font-size:10.5px;"></div>
         </div>
       </div>
 
@@ -3017,7 +3250,8 @@ export function mountAgentTab(root, ctx) {
                     <span class="badge">${esc(s.slug)}</span>
                     <span class="badge ${s.isActive !== false ? "badge-emerald" : ""}">${s.isActive !== false ? "активен" : "выкл"}</span>
                   </div>
-                  <div class="muted" style="font-size:11px;">${esc(s.roleTitle || s.toolProfile)}</div>
+                  <div class="muted" style="font-size:10.5px;">${esc(s.roleTitle || "Специализация не задана")}${s.description ? ` · ${esc(String(s.description).slice(0, 100))}` : ""}</div>
+                  <div class="row mt-1"><span class="badge">${s.toolProfile === "full" ? "Полный профиль" : "Ограниченный профиль"}</span><span class="badge">${s.unlockApi ? `API: ${esc(s.model || "свой")}` : "API Оркестратора"}</span>${s.parentSubagentId ? `<span class="badge">↑ ${esc(subagents.find((p) => p.id === s.parentSubagentId)?.name || "Родитель")}</span>` : ""}<span class="muted" style="font-size:9px;">${Number(s.runsCount) || 0} запусков</span></div>
                 </div>
                 <div class="row">
                   <button type="button" class="btn btn-xs" data-sa-chat="${s.id}">💬 Чат</button>
@@ -3028,24 +3262,58 @@ export function mountAgentTab(root, ctx) {
             `).join("") || `<div class="muted">Субагентов пока нет</div>`}
           </div>
 
-          <div style="border-top:1px solid var(--border); padding-top:10px;">
+          <div class="sa-editor-form" style="border-top:1px solid var(--border); padding-top:10px;">
             <div style="font-weight:600; font-size:12.5px;" class="mb-2">${editing ? `Редактирование: ${esc(editing.name)}` : "Создать субагента"}</div>
             <div class="grid-2">
-              <input id="sa-f-name" class="input input-sm" placeholder="Имя (например Кодер)" value="${esc(editing?.name || "")}" />
-              <input id="sa-f-role" class="input input-sm" placeholder="Роль / специализация" value="${esc(editing?.roleTitle || "")}" />
+              <div><label class="field-label">Имя *</label><input id="sa-f-name" class="input input-sm" maxlength="120" placeholder="Например: Кодер" value="${esc(editing?.name || "")}" /></div>
+              <div><label class="field-label">Роль / специализация</label><input id="sa-f-role" class="input input-sm" maxlength="160" placeholder="Например: Frontend-разработчик" value="${esc(editing?.roleTitle || "")}" /></div>
             </div>
             <div class="grid-2 mt-1">
-              <select id="sa-f-profile" class="select select-sm">
-                ${TOOL_PROFILES.map(([v, l]) => `<option value="${v}" ${(editing?.toolProfile || "full") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
-              </select>
-              <div class="row">
-                <input id="sa-f-color" type="color" value="${esc(editing?.color || "#7c5cff")}" style="width:42px; height:30px; border:0; background:transparent;" />
-                <label class="row" style="font-size:11px;"><input id="sa-f-enabled" type="checkbox" ${editing?.isActive !== false ? "checked" : ""} /> Активен</label>
-              </div>
+              <div><label class="field-label">Slug (для handoff)</label><input id="sa-f-slug" class="input input-sm" placeholder="автоматически из имени" value="${esc(editing?.slug || "")}" /></div>
+              <div><label class="field-label">Профиль инструментов</label><select id="sa-f-profile" class="select select-sm">${TOOL_PROFILES.map(([v, l]) => `<option value="${v}" ${(editing?.toolProfile || "restricted") === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
             </div>
-            <textarea id="sa-f-sys" class="textarea mt-1" rows="2" placeholder="Системный промпт субагента…">${esc(editing?.systemPrompt || "")}</textarea>
+            <label class="field-label mt-1">Описание</label>
+            <textarea id="sa-f-description" class="textarea" rows="2" maxlength="600" placeholder="Что именно делает этот специалист?">${esc(editing?.description || "")}</textarea>
+            <div class="grid-2 mt-1">
+              <div class="row">
+                <input id="sa-f-color" type="color" value="${esc(editing?.color || "#7c5cff")}" style="width:42px;height:30px;border:0;background:transparent;" />
+                <label class="row" style="font-size:11px;"><input id="sa-f-enabled" type="checkbox" ${editing?.isActive !== false ? "checked" : ""} /> Активен в дереве</label>
+              </div>
+              <label class="row" style="font-size:11px;cursor:pointer;"><input id="sa-f-orchestrator-call" type="checkbox" ${editing?.orchestratorCanCall !== false ? "checked" : ""} /> Оркестратор вызывает напрямую</label>
+            </div>
+            <div class="grid-2 mt-1">
+              <div><label class="field-label">Родительский субагент</label><select id="sa-f-parent" class="select select-sm"><option value="">— нет (узел Оркестратора) —</option>${subagents.filter((s) => s.id !== editing?.id).map((s) => {
+                  let cursor = s;
+                  const seenParents = new Set();
+                  let createsCycle = false;
+                  while (cursor && !seenParents.has(Number(cursor.id))) {
+                    if (Number(cursor.id) === Number(editing?.id)) { createsCycle = true; break; }
+                    seenParents.add(Number(cursor.id));
+                    const parentId = Number(cursor.parentSubagentId) || 0;
+                    cursor = parentId ? subagents.find((parent) => Number(parent.id) === parentId) : null;
+                  }
+                  if (Number(s.id) === Number(editing?.id)) createsCycle = true;
+                  return `<option value="${s.id}" ${createsCycle ? "disabled" : ""} ${Number(editing?.parentSubagentId) === Number(s.id) ? "selected" : ""}>${esc(s.name)}${createsCycle ? " (нельзя: цикл)" : ""}</option>`;
+                }).join("")}</select></div>
+              <div><label class="field-label">Разрешённые вызываемые субагенты (handoff)</label><input id="sa-f-callees" class="input input-sm" value="${esc((editing?.allowedCallees?.length ? editing.allowedCallees : ["*"]).join(", "))}" placeholder="* или slug через запятую" /></div>
+            </div>
+            <label class="field-label mt-1">Системный промпт субагента</label>
+            <textarea id="sa-f-sys" class="textarea" rows="3" maxlength="16000" placeholder="Инструкции и ограничения для специалиста…">${esc(editing?.systemPrompt || "")}</textarea>
+
+            <div class="sa-api-editor mt-2">
+              <label class="row" style="font-size:11px;cursor:pointer;"><input id="sa-f-unlock-api" type="checkbox" ${editing?.unlockApi ? "checked" : ""} /> <b>Разблокировать собственное подключение к API</b></label>
+              <div id="sa-f-api-fields" class="grid-2 mt-1" style="${editing?.unlockApi ? "" : "display:none;"}">
+                <div><label class="field-label">Провайдер</label><select id="sa-f-provider" class="select select-sm">${SUBAGENT_PROVIDERS.map(([id, label]) => `<option value="${id}" ${(editing?.provider || "local") === id ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></div>
+                <div><label class="field-label">Режим раздумий</label><select id="sa-f-reasoning" class="select select-sm">${reasoningModes.map(([val, label]) => `<option value="${esc(val)}" ${(editing?.reasoningMode || "default") === val ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></div>
+                <div><label class="field-label">Base URL</label><input id="sa-f-base-url" class="input input-sm" value="${esc(editing?.baseUrl || "")}" placeholder="http://127.0.0.1:8888/v1" /></div>
+                <div><label class="field-label">Модель</label><input id="sa-f-model" class="input input-sm" value="${esc(editing?.model || "")}" placeholder="ID модели" /></div>
+                <input id="sa-f-api-key" type="password" class="input input-sm" placeholder="${editing?.hasApiKey ? `Ключ сохранён (${esc(editing.apiKeyHint || "есть")}); пусто — без изменений` : "API-ключ (необязательно для локального сервера)"}" />
+                ${editing?.hasApiKey ? `<label class="row" style="font-size:10px;"><input id="sa-f-clear-api-key" type="checkbox" /> Удалить сохранённый ключ</label>` : ""}
+              </div>
+              <div class="muted mt-1" style="font-size:9.5px;">По умолчанию используется API и модель Оркестратора. Ключ передаётся только CRM и хранится зашифрованно.</div>
+            </div>
             <div class="row mt-2">
-              <button type="button" id="sa-save-form" class="btn btn-sm btn-primary">${editing ? "Сохранить" : "Создать субагента"}</button>
+              <button type="button" id="sa-save-form" class="btn btn-sm btn-primary">${editing ? "Сохранить субагента" : "Создать субагента"}</button>
               ${editing ? `<button type="button" id="sa-cancel-edit" class="btn btn-sm">Отмена</button>` : ""}
             </div>
           </div>
@@ -3055,17 +3323,28 @@ export function mountAgentTab(root, ctx) {
         <div class="card col">
           <div class="row-between">
             <div style="font-weight:600; font-size:14px;">Журнал запусков (${runs.length}) и прямой чат</div>
-            <select id="sa-chat-select" class="select select-sm" style="width:190px;">
-              <option value="0">— выберите субагента —</option>
-              ${subagents.map((s) => `<option value="${s.id}" ${s.id === st.selectedSubId ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
-            </select>
+            <div class="row">
+              <select id="sa-chat-select" class="select select-sm" style="width:170px;">
+                <option value="0">— выберите субагента —</option>
+                ${subagents.map((s) => `<option value="${s.id}" ${s.id === st.selectedSubId ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+              </select>
+              <select id="sa-conversation-select" class="select select-sm" style="width:190px;" ${st.selectedSubId ? "" : "disabled"}>
+                <option value="0">+ Новый диалог</option>
+                ${(st.subagentsData.conversations || []).map((conv) => `<option value="${conv.id}" ${Number(conv.id) === Number(st.activeSubConvId) ? "selected" : ""}>${esc(conv.title || `Диалог #${conv.id}`)}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div class="row" style="justify-content:flex-end;">
+            <button type="button" id="sa-conversation-new" class="btn btn-xs" ${st.selectedSubId ? "" : "disabled"}>＋ Новый диалог</button>
+            ${st.activeSubConvId ? `<button type="button" id="sa-conversation-rename" class="btn btn-xs">Переименовать</button><button type="button" id="sa-conversation-delete" class="btn btn-xs btn-danger">Удалить диалог</button>` : ""}
           </div>
           <div class="col" style="max-height:170px; overflow-y:auto;">
             ${runs.slice(0, 15).map((r) => `
               <div class="card-sm row-between">
                 <div style="min-width:0; flex:1;">
-                  <div><b>${esc(r.subagentName || r.subagentSlug || `#${r.id}`)}</b> <span class="badge">${esc(r.status)}</span></div>
-                  <div class="muted" style="font-size:10.5px;">${esc((r.outputSummary || r.inputSummary || "").slice(0, 90))}</div>
+                  <div><b>${esc(r.subagentName || r.subagentSlug || `#${r.id}`)}</b> <span class="badge ${r.status === "error" || r.status === "blocked" ? "badge-red" : r.status === "completed" ? "badge-emerald" : r.status === "running" ? "badge-amber" : ""}">${esc(RUN_STATUS_LABELS[r.status] || r.status)}</span></div>
+                  <div class="muted" style="font-size:10px;">${esc((r.outputSummary || r.inputSummary || "").slice(0, 90))}</div>
+                  <div class="muted" style="font-size:9px;">${esc(r.model || "Модель Оркестратора")} · ${esc(formatTokens(Number(r.totalTokens) || 0))} токенов${r.status === "running" && r.updatedAt ? ` · с ${esc(formatDateTime(r.updatedAt))}` : ""}</div>
                 </div>
                 <div class="row">
                   ${r.status === "running" ? `<button type="button" class="btn btn-xs btn-danger" data-run-cancel="${r.id}">Стоп</button>` : `<button type="button" class="btn btn-xs" data-run-retry="${r.id}">Повторить</button>`}
@@ -3076,7 +3355,7 @@ export function mountAgentTab(root, ctx) {
 
           <div style="border-top:1px solid var(--border); padding-top:8px;">
             <div id="sa-direct-msgs" class="col" style="max-height:200px; overflow-y:auto; margin-bottom:8px;">
-              ${st.subMessages.map((m) => `<div class="card-sm"><b>${m.role === "user" ? "Вы" : "Субагент"}:</b> ${renderMarkdown(m.content || "")}</div>`).join("") || `<div class="muted" style="font-size:11px;">Выберите субагента для прямого чата</div>`}
+              ${st.subMessages.map((m, idx) => `<div class="card-sm"><b>${m.role === "user" ? "Вы" : "Субагент"}:</b>${m.reasoning ? `<details class="reasoning-box mt-1" data-sa-dir-key="sa-dir-r-${idx}"><summary class="reasoning-toggle">🧠 Раздумья модели (${String(m.reasoning).length} симв.)</summary><div class="reasoning-body">${esc(m.reasoning)}</div></details>` : ""}<div class="mt-1">${renderMarkdown(m.content || "")}</div>${Array.isArray(m.files) && m.files.length ? `<div class="muted mt-1" style="font-size:9px;">Файлы: ${m.files.map((file) => esc(file)).join(", ")}</div>` : ""}</div>`).join("") || `<div class="muted" style="font-size:11px;">Выберите субагента для прямого чата или создайте новый диалог</div>`}
             </div>
             <div class="row">
               <input id="sa-direct-input" class="input input-sm" style="flex:1" placeholder="Написать выбранному субагенту…" ${st.selectedSubId ? "" : "disabled"} />
@@ -3087,15 +3366,115 @@ export function mountAgentTab(root, ctx) {
       </div>
     `;
 
-    host.querySelector("#sa-refresh-btn").onclick = refreshSubagents;
+    host.querySelector("#sa-refresh-btn").onclick = async () => {
+      if (treeHasDraft()) {
+        const ok = await confirmDialog({
+          title: "Отбросить изменения дерева?",
+          message: "Несохранённые позиции узлов будут отменены и заменены данными с сервера.",
+          confirmLabel: "Обновить",
+        });
+        if (!ok) return;
+      }
+      st.treeDraftPositions = {};
+      st.treeDraftOrchestratorPos = null;
+      st.treeDraftBaseVersion = null;
+      st.treeConflict = null;
+      await refreshSubagents();
+    };
+    host.querySelector("#sa-tree-save").onclick = () => { void saveSubagentsTree(false); };
+    host.querySelector("#sa-tree-reset").onclick = resetSubagentsTreeLayout;
+    updateTreeStatus();
+
+    const treeSvg = host.querySelector("#sa-tree-svg");
+    if (treeSvg) {
+      treeSvg.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        const target = ev.target?.closest?.("[data-tree-drag]");
+        if (!target) return;
+        const ctm = treeSvg.getScreenCTM?.();
+        if (!ctm) return;
+        const dragId = target.getAttribute("data-tree-drag");
+        const x = Number(target.getAttribute("data-x"));
+        const y = Number(target.getAttribute("data-y"));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        st.treeDrag = {
+          type: dragId === "orchestrator" ? "orchestrator" : "subagent",
+          id: dragId === "orchestrator" ? 0 : Number(dragId),
+          editId: target.getAttribute("data-tree-edit"),
+          originX: x,
+          originY: y,
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          scaleX: Math.hypot(ctm.a, ctm.b) || 1,
+          scaleY: Math.hypot(ctm.c, ctm.d) || 1,
+          pointerId: ev.pointerId,
+          moved: false,
+        };
+        try { treeSvg.setPointerCapture(ev.pointerId); } catch {}
+        ev.preventDefault();
+      });
+      treeSvg.addEventListener("pointermove", (ev) => {
+        const drag = st.treeDrag;
+        if (!drag) return;
+        const dxClient = ev.clientX - drag.startClientX;
+        const dyClient = ev.clientY - drag.startClientY;
+        if (!drag.moved && Math.hypot(dxClient, dyClient) < 4) return;
+        drag.moved = true;
+        if (st.treeDraftBaseVersion === null) st.treeDraftBaseVersion = st.subagentsData.treeVersion ?? null;
+        st.treeSuppressClickUntil = Date.now() + 350;
+        const x = Math.round(Math.max(-2000, Math.min(8000, drag.originX + dxClient / drag.scaleX)) * 10) / 10;
+        const y = Math.round(Math.max(-2000, Math.min(8000, drag.originY + dyClient / drag.scaleY)) * 10) / 10;
+        if (drag.type === "orchestrator") {
+          st.treeDraftOrchestratorPos = { x, y };
+        } else {
+          st.treeDraftPositions = { ...st.treeDraftPositions, [drag.id]: { posX: x, posY: y } };
+        }
+        updateTreeSvgOnly();
+        updateTreeStatus();
+        ev.preventDefault();
+      });
+      const finishTreeDrag = (ev) => {
+        const drag = st.treeDrag;
+        if (!drag || (ev.pointerId !== undefined && ev.pointerId !== drag.pointerId)) return;
+        st.treeDrag = null;
+        try { if (treeSvg.hasPointerCapture?.(drag.pointerId)) treeSvg.releasePointerCapture(drag.pointerId); } catch {}
+        if (drag.moved) {
+          st.treeSuppressClickUntil = Date.now() + 350;
+          updateTreeStatus();
+          return;
+        }
+        if (drag.type === "subagent" && drag.editId && Date.now() >= st.treeSuppressClickUntil) {
+          st.editingSubagentId = Number(drag.editId);
+          renderSubagentsPanel();
+        }
+      };
+      treeSvg.addEventListener("pointerup", finishTreeDrag);
+      treeSvg.addEventListener("pointercancel", finishTreeDrag);
+      treeSvg.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        const target = ev.target?.closest?.("[data-tree-edit]");
+        if (!target) return;
+        ev.preventDefault();
+        st.editingSubagentId = Number(target.getAttribute("data-tree-edit"));
+        renderSubagentsPanel();
+      });
+    }
     host.querySelector("#sa-routing-mode").onchange = async (ev) => {
       try {
         await apiJson("/api/agent/subagents", { method: "PATCH", body: JSON.stringify({ routingMode: ev.target.value }) });
+        st.subagentsData.routingMode = ev.target.value;
         showToast("Режим маршрутизации обновлён", "ok");
+        await refreshSubagents();
       } catch (err) { showToast(err.message, "error"); }
     };
     host.querySelector("#ov-unlock-api").onchange = (ev) => {
       host.querySelector("#ov-custom-api").style.display = ev.target.checked ? "grid" : "none";
+    };
+    host.querySelector("#ov-provider").onchange = (ev) => {
+      const preset = SUBAGENT_PROVIDERS.find(([id]) => id === ev.target.value);
+      if (!preset || preset[0] === "custom") return;
+      host.querySelector("#ov-base-url").value = preset[2];
+      if (preset[3]) host.querySelector("#ov-model").value = preset[3];
     };
     // Мгновенное переключение Надсмотрщика
     host.querySelector("#ov-enabled-chk").onchange = async (ev) => {
@@ -3126,9 +3505,11 @@ export function mountAgentTab(root, ctx) {
               mode: host.querySelector("#ov-mode").value,
               systemPrompt: host.querySelector("#ov-system-prompt").value,
               unlockApi: host.querySelector("#ov-unlock-api").checked,
+              provider: host.querySelector("#ov-provider").value,
               baseUrl: host.querySelector("#ov-base-url").value.trim(),
               model: host.querySelector("#ov-model").value.trim(),
               ...(keyVal ? { apiKey: keyVal } : {}),
+              ...(host.querySelector("#ov-clear-api-key")?.checked ? { clearApiKey: true } : {}),
             },
           }),
         });
@@ -3137,6 +3518,15 @@ export function mountAgentTab(root, ctx) {
       } catch (err) { showToast(err.message, "error"); }
     };
 
+    host.querySelector("#sa-f-unlock-api").onchange = (ev) => {
+      host.querySelector("#sa-f-api-fields").style.display = ev.target.checked ? "grid" : "none";
+    };
+    host.querySelector("#sa-f-provider").onchange = (ev) => {
+      const preset = SUBAGENT_PROVIDERS.find(([id]) => id === ev.target.value);
+      if (!preset || preset[0] === "custom") return;
+      host.querySelector("#sa-f-base-url").value = preset[2];
+      if (preset[3]) host.querySelector("#sa-f-model").value = preset[3];
+    };
     host.querySelector("#sa-new-btn").onclick = () => { st.editingSubagentId = 0; renderSubagentsPanel(); };
     if (host.querySelector("#sa-cancel-edit")) {
       host.querySelector("#sa-cancel-edit").onclick = () => { st.editingSubagentId = 0; renderSubagentsPanel(); };
@@ -3164,13 +3554,41 @@ export function mountAgentTab(root, ctx) {
       };
     });
     host.querySelector("#sa-save-form").onclick = async () => {
+      const name = host.querySelector("#sa-f-name").value.trim();
+      const systemPrompt = host.querySelector("#sa-f-sys").value.trim();
+      const callees = host.querySelector("#sa-f-callees").value.split(/[\n,]/).map((value) => value.trim()).filter(Boolean);
+      const knownSlugs = new Set(subagents.filter((item) => Number(item.id) !== Number(st.editingSubagentId)).map((item) => String(item.slug)));
+      const unknownCallees = callees.filter((slug) => slug !== "*" && !knownSlugs.has(slug));
+      const nextActive = host.querySelector("#sa-f-enabled").checked;
+      const wasActive = editing ? editing.isActive !== false : false;
+      const activating = nextActive && !wasActive;
+      if (!name) { showToast("Укажите название субагента", "error"); return; }
+      if (!systemPrompt) { showToast("Системный промпт обязателен: опишите правила работы субагента", "error"); return; }
+      if (unknownCallees.length) { showToast(`Неизвестные slug: ${unknownCallees.join(", ")}`, "error"); return; }
+      if (activating && activeSubagentsCount >= (Number(limits.maxActive) || 10)) {
+        showToast(`Одновременно может быть активно не более ${Number(limits.maxActive) || 10} субагентов`, "error");
+        return;
+      }
+      const apiKey = host.querySelector("#sa-f-api-key").value.trim();
       const payload = {
-        name: host.querySelector("#sa-f-name").value.trim(),
+        name,
+        slug: host.querySelector("#sa-f-slug").value.trim(),
         roleTitle: host.querySelector("#sa-f-role").value.trim(),
+        description: host.querySelector("#sa-f-description").value.trim(),
         toolProfile: host.querySelector("#sa-f-profile").value,
         color: host.querySelector("#sa-f-color").value,
         isActive: host.querySelector("#sa-f-enabled").checked,
+        parentSubagentId: Number(host.querySelector("#sa-f-parent").value) || null,
+        orchestratorCanCall: host.querySelector("#sa-f-orchestrator-call").checked,
+        allowedCallees: host.querySelector("#sa-f-callees").value.split(/[\n,]/).map((value) => value.trim()).filter(Boolean),
         systemPrompt: host.querySelector("#sa-f-sys").value,
+        unlockApi: host.querySelector("#sa-f-unlock-api").checked,
+        provider: host.querySelector("#sa-f-provider").value,
+        baseUrl: host.querySelector("#sa-f-base-url").value.trim(),
+        model: host.querySelector("#sa-f-model").value.trim(),
+        reasoningMode: host.querySelector("#sa-f-reasoning").value || "default",
+        ...(apiKey ? { apiKey } : {}),
+        ...(host.querySelector("#sa-f-clear-api-key")?.checked ? { clearApiKey: true } : {}),
       };
       try {
         if (st.editingSubagentId) {
@@ -3198,6 +3616,37 @@ export function mountAgentTab(root, ctx) {
       st.subMessages = [];
       refreshSubagents();
     };
+    host.querySelector("#sa-conversation-select").onchange = (ev) => {
+      st.activeSubConvId = Number(ev.target.value || 0);
+      st.subMessages = [];
+      refreshSubagents();
+    };
+    host.querySelector("#sa-conversation-new").onclick = () => {
+      st.activeSubConvId = 0;
+      st.subMessages = [];
+      renderSubagentsPanel();
+      host.querySelector("#sa-direct-input")?.focus();
+    };
+    host.querySelector("#sa-conversation-rename")?.addEventListener("click", async () => {
+      const current = (st.subagentsData.conversations || []).find((conversation) => Number(conversation.id) === Number(st.activeSubConvId));
+      const nextTitle = await promptDialog({ title: "Переименовать диалог", defaultValue: current?.title || "", placeholder: "Название диалога" });
+      if (!nextTitle) return;
+      try {
+        await apiJson(`/api/agent/conversations/${st.activeSubConvId}`, { method: "PATCH", body: JSON.stringify({ title: nextTitle }) });
+        await refreshSubagents();
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    host.querySelector("#sa-conversation-delete")?.addEventListener("click", async () => {
+      const current = (st.subagentsData.conversations || []).find((conversation) => Number(conversation.id) === Number(st.activeSubConvId));
+      const ok = await confirmDialog({ title: "Удалить диалог субагента?", message: `Удалить «${current?.title || "Диалог"}» вместе с историей?`, confirmLabel: "Удалить" });
+      if (!ok) return;
+      try {
+        await apiJson(`/api/agent/conversations/${st.activeSubConvId}`, { method: "DELETE" });
+        st.activeSubConvId = 0;
+        st.subMessages = [];
+        await refreshSubagents();
+      } catch (err) { showToast(err.message, "error"); }
+    });
     host.querySelectorAll("[data-run-cancel]").forEach((b) => {
       b.onclick = async () => {
         try {

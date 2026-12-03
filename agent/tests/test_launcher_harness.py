@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -567,6 +568,228 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 st, dom_err = call("GET", "/api/agent/tasks/999")
                 self.assertEqual(st, 404)
                 self.assertEqual(dom_err.get("error"), "Задание не найдено")
+            finally:
+                srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_local_subagents_extended_fields_tree_version_and_positions(self) -> None:
+        def old_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            html = b"<!DOCTYPE html><html><body>404 This page could not be found.</body></html>"
+            h.send_response(404)
+            h.send_header("Content-Type", "text/html; charset=utf-8")
+            h.send_header("Content-Length", str(len(html)))
+            h.end_headers()
+            h.wfile.write(html)
+
+        crm_srv, crm_port = self.start_json_server(old_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                srv.start()
+                srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+                srv.settings.crm_session_token = "tok_local_subagents"
+
+                def call(method: str, path: str, payload: Any = None) -> tuple[int, Dict[str, Any]]:
+                    raw = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    headers = {"X-Harness-Token": srv.token}
+                    if raw is not None:
+                        headers["Content-Type"] = "application/json"
+                    request = urllib.request.Request(
+                        f"{srv.base_url()}{path}", data=raw, headers=headers, method=method,
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=5) as response:
+                            return response.status, json.loads(response.read().decode("utf-8"))
+                    except urllib.error.HTTPError as error:
+                        return error.code, json.loads(error.read().decode("utf-8"))
+
+                status, initial = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(initial["orchestratorPos"], {"x": None, "y": None})
+                self.assertEqual(len(initial["treeVersion"]), 16)
+                self.assertEqual(initial["overseer"]["provider"], "custom")
+
+                status, created = call("POST", "/api/agent/subagents", {
+                    "name": "Кодер",
+                    "slug": "api_builder",
+                    "roleTitle": "Backend-разработчик",
+                    "description": "Сервис и тесты",
+                    "toolProfile": "restricted",
+                    "systemPrompt": "Пиши тесты",
+                    "isActive": True,
+                    "parentSubagentId": None,
+                    "orchestratorCanCall": True,
+                    "allowedCallees": ["*"],
+                    "unlockApi": True,
+                    "provider": "custom",
+                    "baseUrl": "127.0.0.1:8888/v1/",
+                    "model": "local-test-model",
+                    "reasoningMode": "high",
+                    "posX": 120.5,
+                    "posY": -45.25,
+                    "apiKey": "initial-local-secret",
+                })
+                self.assertEqual(status, 201)
+                first = created["subagent"]
+                sub_id = first["id"]
+                self.assertEqual(first["slug"], "api-builder")
+                self.assertEqual(first["toolProfile"], "restricted")
+                self.assertEqual(first["reasoningMode"], "high")
+                self.assertTrue(first["hasApiKey"])
+                self.assertNotIn("apiKey", first)
+                self.assertEqual(first["posX"], 120.5)
+                self.assertEqual(first["posY"], -45.2)
+
+                status, second_created = call("POST", "/api/agent/subagents", {
+                    "name": "Тестировщик",
+                    "parentSubagentId": sub_id,
+                    "allowedCallees": [first["slug"]],
+                    "systemPrompt": "Проверяй",
+                })
+                self.assertEqual(status, 201)
+                second_id = second_created["subagent"]["id"]
+
+                status, settings = call("PATCH", "/api/agent/subagents", {
+                    "routingMode": "layered",
+                    "overseer": {"enabled": True, "mode": "rules_only", "provider": "local"},
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(settings["routingMode"], "layered")
+                self.assertEqual(settings["overseer"]["mode"], "rules_only")
+
+                status, before_tree = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(before_tree["limits"]["activeCount"], 2)
+                self.assertEqual(before_tree["subagents"][0]["apiKeyHint"], "init…et")
+                version = before_tree["treeVersion"]
+                version_rows = []
+                for item in sorted(before_tree["subagents"], key=lambda row: row["id"]):
+                    callees_key = "|".join(sorted(str(value).strip().lower() for value in item["allowedCallees"]))
+                    version_rows.append("~".join((
+                        str(item["id"]),
+                        "1" if item["isActive"] else "0",
+                        str(item["parentSubagentId"] or 0),
+                        "1" if item["orchestratorCanCall"] else "0",
+                        callees_key,
+                    )))
+                version_rows.append("mode:layered")
+                expected_version = hashlib.sha256("\n".join(version_rows).encode("utf-8")).hexdigest()[:16]
+                self.assertEqual(version, expected_version)
+                nodes = [
+                    {
+                        "id": sub_id, "isActive": True, "parentSubagentId": None,
+                        "orchestratorCanCall": True, "allowedCallees": ["*"], "posX": 480, "posY": 260,
+                    },
+                    {
+                        "id": second_id, "isActive": True, "parentSubagentId": sub_id,
+                        "orchestratorCanCall": True, "allowedCallees": [first["slug"]], "posX": 690, "posY": 410,
+                    },
+                ]
+                status, saved_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": nodes,
+                    "routingMode": "layered",
+                    "orchestratorPos": {"x": 90, "y": 55},
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(saved_tree["orchestratorPos"], {"x": 90, "y": 55})
+                self.assertEqual(saved_tree["subagents"][0]["posX"], 480)
+                self.assertEqual(saved_tree["subagents"][1]["posY"], 410)
+                # Позиции косметические и не меняют semantic treeVersion.
+                self.assertEqual(saved_tree["treeVersion"], version)
+                status, persisted_tree = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(persisted_tree["orchestratorPos"], {"x": 90, "y": 55})
+                self.assertEqual(persisted_tree["subagents"][0]["posX"], 480)
+                self.assertEqual(persisted_tree["subagents"][1]["posY"], 410)
+
+                status, self_parent_patch = call("PATCH", f"/api/agent/subagents/{sub_id}", {"parentSubagentId": sub_id})
+                self.assertEqual(status, 400)
+                self.assertIn("родителем самого себя", self_parent_patch["error"])
+
+                status, self_parent_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "parentSubagentId": sub_id}],
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 400)
+                self.assertIn("родителем самого себя", self_parent_tree["error"])
+
+                changed_nodes = [{"id": sub_id, "orchestratorCanCall": False}]
+                status, changed_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": changed_nodes,
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 200)
+                self.assertNotEqual(changed_tree["treeVersion"], version)
+
+                status, conflict = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "isActive": False}],
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 409)
+                self.assertEqual(conflict["code"], "tree_conflict")
+                self.assertTrue(any(item["field"] == "isActive" for item in conflict["conflicts"]))
+
+                status, forced = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "isActive": False}],
+                    "expectedVersion": version,
+                    "force": True,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(forced["limits"]["activeCount"], 1)
+
+                status, patched = call("PATCH", f"/api/agent/subagents/{sub_id}", {
+                    "description": "Обновлённое описание",
+                    "toolProfile": "full",
+                    "provider": "openai",
+                    "baseUrl": "https://api.example.test/v1/",
+                    "model": "test-model",
+                    "reasoningMode": "off",
+                    "apiKey": "replacement-local-secret",
+                    "posX": -1999.96,
+                    "posY": 9000,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(patched["subagent"]["description"], "Обновлённое описание")
+                self.assertEqual(patched["subagent"]["toolProfile"], "full")
+                self.assertEqual(patched["subagent"]["posX"], -2000)
+                self.assertEqual(patched["subagent"]["posY"], 8000)
+                self.assertTrue(patched["subagent"]["hasApiKey"])
+                self.assertNotIn("apiKey", patched["subagent"])
+
+                status, conversation = call("POST", "/api/agent/conversations", {
+                    "kind": "subagent", "subagentId": sub_id, "title": "Контекстный чат",
+                })
+                self.assertEqual(status, 201)
+                conv_id = conversation["conversation"]["id"]
+                status, _ = call("POST", f"/api/agent/conversations/{conv_id}/messages", {
+                    "role": "assistant", "content": "Локальный ответ",
+                })
+                self.assertEqual(status, 201)
+                status, selected = call(
+                    "GET", f"/api/agent/subagents?subagentId={sub_id}&conversationId={conv_id}&onlyConversation=1",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(selected["selectedConversation"]["messages"][0]["content"], "Локальный ответ")
+
+                status, cleared = call("PATCH", f"/api/agent/subagents/{sub_id}", {"clearApiKey": True})
+                self.assertEqual(status, 200)
+                self.assertFalse(cleared["subagent"]["hasApiKey"])
+
+                status, _ = call("DELETE", f"/api/agent/subagents/{sub_id}")
+                self.assertEqual(status, 200)
+                status, after_delete = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(after_delete["subagents"]), 1)
+                self.assertIsNone(after_delete["subagents"][0]["parentSubagentId"])
+                self.assertEqual(after_delete["subagents"][0]["allowedCallees"], [])
+                self.assertEqual(after_delete["conversations"], [])
             finally:
                 srv.shutdown()
                 crm_srv.shutdown()

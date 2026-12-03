@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import mimetypes
 import os
 import re
@@ -1821,11 +1822,13 @@ class HarnessServer:
         default_store: Dict[str, Any] = {
             "nextId": 1,
             "routingMode": "linear",
+            "orchestratorPos": {"x": None, "y": None},
             "overseer": {
-                "enabled": False,
+                "enabled": True,
                 "mode": "strict",
                 "systemPrompt": "",
                 "unlockApi": False,
+                "provider": "custom",
                 "baseUrl": "",
                 "model": "",
                 "hasApiKey": False,
@@ -1866,15 +1869,252 @@ class HarnessServer:
         if key and not hint:
             hint = f"{key[:4]}…{key[-2:]}" if len(key) >= 8 else "сохранён"
         return {
-            "enabled": bool(ov.get("enabled", False)),
-            "mode": str(ov.get("mode") or "strict"),
+            "enabled": bool(ov.get("enabled", True)),
+            "mode": "rules_only" if str(ov.get("mode") or "").lower() == "rules_only" else "strict",
             "systemPrompt": str(ov.get("systemPrompt") or ""),
             "unlockApi": bool(ov.get("unlockApi", False)),
+            "provider": str(ov.get("provider") or "custom"),
             "baseUrl": str(ov.get("baseUrl") or ""),
             "model": str(ov.get("model") or ""),
             "hasApiKey": bool(key or ov.get("hasApiKey")),
             "apiKeyHint": hint,
         }
+
+    @staticmethod
+    def _local_subagent_timestamp() -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    @staticmethod
+    def _local_subagent_slug(raw: Any) -> str:
+        cyr_map = {
+            "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+            "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+            "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+            "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+            "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+        }
+        out: List[str] = []
+        for ch in str(raw or "").strip().lower():
+            if ch in cyr_map:
+                out.append(cyr_map[ch])
+            elif "a" <= ch <= "z" or "0" <= ch <= "9":
+                out.append(ch)
+            elif ch in "-_ .":
+                out.append("-")
+        clean = re.sub(r"-+", "-", "".join(out)).strip("-")[:48]
+        return clean or "subagent"
+
+    @classmethod
+    def _unique_local_subagent_slug(
+        cls,
+        raw: Any,
+        subagents: List[Mapping[str, Any]],
+        exclude_id: int = 0,
+    ) -> str:
+        base = cls._local_subagent_slug(raw)
+        taken = {
+            str(item.get("slug") or "").lower()
+            for item in subagents
+            if _safe_int(item.get("id")) != exclude_id
+        }
+        if base not in taken:
+            return base
+        for suffix in range(2, 71):
+            candidate = f"{base[:42]}-{suffix}"
+            if candidate not in taken:
+                return candidate
+        return f"{base[:38]}-{int(time.time()) % 100000:05d}"
+
+    @staticmethod
+    def _local_subagent_callees(raw: Any) -> List[str]:
+        values: List[Any]
+        if raw is None:
+            values = ["*"]
+        elif isinstance(raw, list):
+            values = raw
+        elif isinstance(raw, str):
+            clean = raw.strip()
+            if not clean or clean == "*":
+                values = ["*"] if clean == "*" or not clean else []
+            else:
+                try:
+                    parsed = json.loads(clean)
+                except (TypeError, ValueError):
+                    parsed = None
+                values = parsed if isinstance(parsed, list) else re.split(r"[\r\n,]+", clean)
+        else:
+            values = []
+        normalized = list(dict.fromkeys(str(value or "").strip()[:64] for value in values if str(value or "").strip()))
+        if "*" in normalized:
+            return ["*"]
+        return normalized[:50]
+
+    @staticmethod
+    def _local_subagent_coord(raw: Any) -> Optional[float]:
+        if raw is None or raw == "":
+            return None
+        try:
+            number = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            return None
+        return round(max(-2000.0, min(8000.0, number)) * 10) / 10
+
+    @staticmethod
+    def _local_subagent_parent_id(raw: Any) -> Optional[int]:
+        if raw is None or raw == "":
+            return None
+        try:
+            number = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number) or not number.is_integer() or number <= 0:
+            return None
+        return int(number)
+
+    @classmethod
+    def _public_local_subagent(cls, raw: Mapping[str, Any]) -> Dict[str, Any]:
+        item = dict(raw)
+        api_key = str(item.pop("apiKey", "") or "").strip()
+        key_hint = str(item.get("apiKeyHint") or "")
+        if api_key and not key_hint:
+            key_hint = f"{api_key[:4]}…{api_key[-2:]}" if len(api_key) >= 8 else "сохранён"
+        sub_id = _safe_int(item.get("id"))
+        parent_id = cls._local_subagent_parent_id(item.get("parentSubagentId"))
+        reasoning = str(item.get("reasoningMode") or "default").strip().lower()
+        if reasoning not in {"default", "off", "low", "medium", "high", "max"}:
+            reasoning = "default"
+        color = str(item.get("color") or "").strip().lower()
+        if not re.fullmatch(r"#[0-9a-f]{6}", color):
+            color = "#8b5cf6"
+        item.update({
+            "id": sub_id,
+            "slug": str(item.get("slug") or ""),
+            "name": str(item.get("name") or ""),
+            "roleTitle": str(item.get("roleTitle") or ""),
+            "description": str(item.get("description") or ""),
+            "systemPrompt": str(item.get("systemPrompt") or ""),
+            "color": color,
+            "isActive": bool(item.get("isActive", True)),
+            "parentSubagentId": parent_id,
+            "orchestratorCanCall": bool(item.get("orchestratorCanCall", True)),
+            "allowedCallees": cls._local_subagent_callees(item.get("allowedCallees")),
+            "toolProfile": "full" if str(item.get("toolProfile") or "").strip().lower() == "full" else "restricted",
+            "posX": cls._local_subagent_coord(item.get("posX")),
+            "posY": cls._local_subagent_coord(item.get("posY")),
+            "unlockApi": bool(item.get("unlockApi", False)),
+            "provider": str(item.get("provider") or "custom"),
+            "baseUrl": str(item.get("baseUrl") or ""),
+            "model": str(item.get("model") or ""),
+            "hasApiKey": bool(api_key or item.get("hasApiKey")),
+            "apiKeyHint": key_hint,
+            "reasoningMode": reasoning,
+            "runsCount": _safe_int(item.get("runsCount")),
+            "conversationsCount": _safe_int(item.get("conversationsCount")),
+            "createdAt": str(item.get("createdAt") or cls._local_subagent_timestamp()),
+            "updatedAt": str(item.get("updatedAt") or cls._local_subagent_timestamp()),
+        })
+        return item
+
+    @classmethod
+    def _local_subagents_tree_version(
+        cls,
+        subagents: List[Mapping[str, Any]],
+        routing_mode: Any,
+    ) -> str:
+        rows: List[str] = []
+        normalized = [cls._public_local_subagent(item) for item in subagents]
+        for item in sorted(normalized, key=lambda row: _safe_int(row.get("id"))):
+            callees = sorted(str(value).strip().lower() for value in item.get("allowedCallees", []))
+            rows.append("~".join((
+                str(_safe_int(item.get("id"))),
+                "1" if item.get("isActive") else "0",
+                str(item.get("parentSubagentId") or 0),
+                "1" if item.get("orchestratorCanCall") else "0",
+                "|".join(callees),
+            )))
+        rows.append(f"mode:{str(routing_mode or '')}")
+        return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()[:16]
+
+    @classmethod
+    def _local_subagent_limits(cls, subagents: List[Mapping[str, Any]]) -> Dict[str, int]:
+        active = sum(1 for item in subagents if cls._public_local_subagent(item).get("isActive"))
+        return {
+            "maxStored": 50,
+            "maxActive": 10,
+            "totalCount": len(subagents),
+            "activeCount": active,
+        }
+
+    @classmethod
+    def _local_subagent_tree_conflicts(
+        cls,
+        subagents: List[Mapping[str, Any]],
+        nodes: List[Any],
+    ) -> List[Dict[str, Any]]:
+        by_id = {_safe_int(item.get("id")): item for item in subagents}
+        conflicts: List[Dict[str, Any]] = []
+        for node in nodes:
+            if not isinstance(node, Mapping):
+                continue
+            current = by_id.get(_safe_int(node.get("id")))
+            if not current:
+                continue
+            cur = cls._public_local_subagent(current)
+            sub_id = _safe_int(cur.get("id"))
+            fields = (
+                ("isActive", "isActive", lambda value: bool(value), lambda value: bool(value)),
+                ("parentSubagentId", "parentSubagentId", cls._local_subagent_parent_id, cls._local_subagent_parent_id),
+                ("orchestratorCanCall", "orchestratorCanCall", lambda value: bool(value), lambda value: bool(value)),
+            )
+            for field, key, convert_client, convert_current in fields:
+                if key not in node:
+                    continue
+                client_value = convert_client(node.get(key))
+                current_value = convert_current(cur.get(key))
+                if client_value != current_value:
+                    conflicts.append({
+                        "id": sub_id,
+                        "name": cur.get("name", ""),
+                        "field": field,
+                        "client": client_value,
+                        "current": current_value,
+                    })
+            if "allowedCallees" in node:
+                client_callees = node.get("allowedCallees")
+                if not isinstance(client_callees, list):
+                    client_callees = cls._local_subagent_callees(client_callees)
+                next_value = ",".join(sorted(str(value) for value in client_callees))
+                prev_value = ",".join(sorted(str(value) for value in cur.get("allowedCallees", [])))
+                if next_value != prev_value:
+                    conflicts.append({
+                        "id": sub_id,
+                        "name": cur.get("name", ""),
+                        "field": "allowedCallees",
+                        "client": next_value,
+                        "current": prev_value,
+                    })
+            if len(conflicts) >= 20:
+                return conflicts[:20]
+        return conflicts[:20]
+
+    @staticmethod
+    def _assert_local_subagent_hierarchy(subagents: List[Mapping[str, Any]]) -> None:
+        parents = {
+            _safe_int(item.get("id")): HarnessServer._local_subagent_parent_id(item.get("parentSubagentId"))
+            for item in subagents
+        }
+        for start_id in parents:
+            seen = set()
+            current: Optional[int] = start_id
+            while current is not None:
+                if current not in parents:
+                    raise ValueError("Родительский субагент не найден")
+                if current in seen:
+                    raise ValueError("Циклическая зависимость в дереве субагентов недопустима")
+                seen.add(current)
+                current = parents.get(current)
 
     def _handle_local_subagents_api(
         self,
@@ -1897,124 +2137,453 @@ class HarnessServer:
         if not isinstance(body, dict):
             body = {}
 
+        subagents = [dict(item) for item in (store.get("subagents") or []) if isinstance(item, Mapping)]
+        routing_mode = "layered" if str(store.get("routingMode") or "").lower() == "layered" else "linear"
+        query_params = urllib.parse.parse_qs(query, keep_blank_values=True)
+
         if path == "/api/agent/subagents" and method == "GET":
-            qs = urllib.parse.parse_qs(query, keep_blank_values=True)
-            sub_id_raw = (qs.get("subagentId") or [""])[0].strip()
-            conv_id_raw = (qs.get("conversationId") or [""])[0].strip()
-            subagents = list(store.get("subagents") or [])
-            convs = self._load_local_conversations_store().get("conversations") or []
-            sub_convs = [
-                c for c in convs
-                if isinstance(c, dict) and c.get("kind") == "subagent"
-                and (not sub_id_raw or str(c.get("subagentId") or "") == sub_id_raw)
+            sub_id_raw = (query_params.get("subagentId") or [""])[0].strip()
+            conv_id_raw = (query_params.get("conversationId") or [""])[0].strip()
+            only_conversation = (query_params.get("onlyConversation") or [""])[0] == "1"
+            conversation_store = self._load_local_conversations_store()
+            all_conversations = [
+                item for item in (conversation_store.get("conversations") or []) if isinstance(item, Mapping)
             ]
-            sel_conv = None
-            if conv_id_raw:
-                for c in sub_convs:
-                    if str(c.get("id")) == conv_id_raw:
-                        sel_conv = {"conversation": c, "messages": c.get("messages") or []}
-                        break
-            active_count = sum(1 for s in subagents if isinstance(s, dict) and s.get("isActive", True))
+            sub_conversations = [
+                item for item in all_conversations
+                if item.get("kind") == "subagent"
+                and (not sub_id_raw or str(item.get("subagentId") or "") == sub_id_raw)
+            ]
+
+            def selected_conversation(item: Mapping[str, Any]) -> Dict[str, Any]:
+                clean = {key: value for key, value in item.items() if key != "messages"}
+                messages = item.get("messages") if isinstance(item.get("messages"), list) else []
+                return {
+                    "conversation": clean,
+                    "messages": messages,
+                    "tokens": {"prompt": 0, "completion": 0, "total": 0},
+                }
+
+            if only_conversation and conv_id_raw:
+                chosen = next((item for item in all_conversations if str(item.get("id")) == conv_id_raw and item.get("kind") == "subagent"), None)
+                handler._send_json(  # type: ignore[attr-defined]
+                    200,
+                    {
+                        "selectedConversation": selected_conversation(chosen) if chosen else None,
+                        "localFallback": True,
+                        "fallbackNotice": notice,
+                    },
+                )
+                return
+
+            chosen = next((item for item in all_conversations if conv_id_raw and str(item.get("id")) == conv_id_raw and item.get("kind") == "subagent"), None)
+            runs = [item for item in (store.get("runs") or []) if isinstance(item, Mapping)]
+            if sub_id_raw:
+                runs = [item for item in runs if str(item.get("subagentId") or "") == sub_id_raw]
+            conversations = [
+                {key: value for key, value in item.items() if key != "messages"}
+                for item in sub_conversations
+            ]
+            orchestrator_pos = store.get("orchestratorPos") if isinstance(store.get("orchestratorPos"), Mapping) else {}
             handler._send_json(  # type: ignore[attr-defined]
                 200,
                 {
                     "ok": True,
                     "localFallback": True,
                     "fallbackNotice": notice,
-                    "subagents": subagents,
-                    "runs": list(store.get("runs") or []),
-                    "conversations": sub_convs,
-                    "selectedConversation": sel_conv,
-                    "routingMode": str(store.get("routingMode") or "linear"),
-                    "overseer": self._public_local_overseer(store.get("overseer") or {}),
-                    "limits": {
-                        "maxStored": 50,
-                        "maxActive": 10,
-                        "totalCount": len(subagents),
-                        "activeCount": active_count,
+                    "subagents": [self._public_local_subagent(item) for item in subagents],
+                    "runs": runs[:80],
+                    "conversations": conversations,
+                    "selectedConversation": selected_conversation(chosen) if chosen else None,
+                    "routingMode": routing_mode,
+                    "orchestratorPos": {
+                        "x": self._local_subagent_coord(orchestrator_pos.get("x")),
+                        "y": self._local_subagent_coord(orchestrator_pos.get("y")),
                     },
+                    "overseer": self._public_local_overseer(store.get("overseer") or {}),
+                    "treeVersion": self._local_subagents_tree_version(subagents, routing_mode),
+                    "limits": self._local_subagent_limits(subagents),
                 },
             )
             return
 
         if path == "/api/agent/subagents" and method == "POST":
-            name = str(body.get("name") or "").strip()
+            name = str(body.get("name") or "").strip()[:120]
             if not name:
-                handler._send_json(400, {"error": "Укажите имя субагента"})  # type: ignore[attr-defined]
+                handler._send_json(400, {"error": "Укажите название субагента"})  # type: ignore[attr-defined]
                 return
-            sid = int(store.get("nextId") or 1)
+            if len(subagents) >= 50:
+                handler._send_json(400, {"error": "Можно создать не более 50 субагентов"})  # type: ignore[attr-defined]
+                return
+            limits = self._local_subagent_limits(subagents)
+            want_active = bool(body.get("isActive", limits["activeCount"] < 10))
+            if want_active and limits["activeCount"] >= 10:
+                handler._send_json(400, {"error": "Одновременно может быть активно не более 10 субагентов"})  # type: ignore[attr-defined]
+                return
+            parent_id = self._local_subagent_parent_id(body.get("parentSubagentId"))
+            if parent_id is not None and not any(_safe_int(item.get("id")) == parent_id for item in subagents):
+                handler._send_json(400, {"error": "Родительский субагент не найден"})  # type: ignore[attr-defined]
+                return
+
+            sid = max(_safe_int(store.get("nextId"), 1), max((_safe_int(item.get("id")) for item in subagents), default=0) + 1)
             store["nextId"] = sid + 1
-            slug_raw = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or f"subagent-{sid}"
+            slug = self._unique_local_subagent_slug(body.get("slug") or name, subagents)
+            callees = self._local_subagent_callees(body.get("allowedCallees"))
+            callees = [value for value in callees if value != slug]
+            api_key = str(body.get("apiKey") or "").strip()[:500]
+            color = str(body.get("color") or "").strip().lower()
+            if not re.fullmatch(r"#[0-9a-f]{6}", color):
+                color = "#8b5cf6"
+            reasoning_mode = str(body.get("reasoningMode") or "default").strip().lower()
+            if reasoning_mode not in {"default", "off", "low", "medium", "high", "max"}:
+                reasoning_mode = "default"
+            now = self._local_subagent_timestamp()
             item = {
                 "id": sid,
-                "slug": f"{slug_raw}-{sid}" if any(s.get("slug") == slug_raw for s in store["subagents"]) else slug_raw,
+                "slug": slug,
                 "name": name,
-                "roleTitle": str(body.get("roleTitle") or "").strip(),
-                "toolProfile": "restricted" if body.get("toolProfile") == "restricted" else "full",
-                "color": str(body.get("color") or "#7c5cff"),
-                "isActive": bool(body.get("isActive", True)),
-                "systemPrompt": str(body.get("systemPrompt") or ""),
-                "parentSubagentId": body.get("parentSubagentId"),
+                "roleTitle": str(body.get("roleTitle") or "").strip()[:160],
+                "description": str(body.get("description") or "").strip()[:600],
+                "systemPrompt": str(body.get("systemPrompt") or "").strip()[:16000],
+                "color": color,
+                "isActive": want_active,
+                "parentSubagentId": parent_id,
+                "orchestratorCanCall": bool(body.get("orchestratorCanCall", True)),
+                "allowedCallees": callees,
+                "toolProfile": "full" if str(body.get("toolProfile") or "").lower() == "full" else "restricted",
+                "posX": self._local_subagent_coord(body.get("posX")),
+                "posY": self._local_subagent_coord(body.get("posY")),
+                "unlockApi": bool(body.get("unlockApi", False)),
+                "provider": str(body.get("provider") or "custom").strip()[:40] or "custom",
+                "baseUrl": _normalize_ai_base(str(body.get("baseUrl") or "")[:400]),
+                "model": str(body.get("model") or "").strip()[:200],
+                "reasoningMode": reasoning_mode,
+                "apiKey": api_key,
+                "apiKeyHint": f"{api_key[:4]}…{api_key[-2:]}" if len(api_key) >= 8 else ("сохранён" if api_key else ""),
+                "runsCount": 0,
+                "conversationsCount": 0,
+                "createdAt": now,
+                "updatedAt": now,
             }
-            store["subagents"].append(item)
+            subagents.append(item)
+            store["subagents"] = subagents
             self._save_local_subagents_store(store)
-            handler._send_json(201, {"ok": True, "localFallback": True, "subagent": item})  # type: ignore[attr-defined]
+            handler._send_json(  # type: ignore[attr-defined]
+                201,
+                {
+                    "ok": True,
+                    "localFallback": True,
+                    "subagent": self._public_local_subagent(item),
+                    "limits": self._local_subagent_limits(subagents),
+                },
+            )
             return
 
         if path == "/api/agent/subagents" and method == "PATCH":
             if "routingMode" in body:
-                rm = str(body.get("routingMode") or "linear")
-                if rm in ("linear", "layered", "cascade"):
-                    store["routingMode"] = rm
+                store["routingMode"] = "layered" if str(body.get("routingMode") or "").strip().lower() == "layered" else "linear"
             if isinstance(body.get("overseer"), dict):
-                ov = dict(store.get("overseer") or {})
-                in_ov = body["overseer"]
-                for k in ("enabled", "mode", "systemPrompt", "unlockApi", "baseUrl", "model"):
-                    if k in in_ov:
-                        ov[k] = in_ov[k]
-                if in_ov.get("apiKey"):
-                    kval = str(in_ov["apiKey"]).strip()
-                    ov["apiKey"] = kval
-                    ov["hasApiKey"] = True
-                    ov["apiKeyHint"] = f"{kval[:4]}…{kval[-2:]}" if len(kval) >= 8 else "сохранён"
-                store["overseer"] = ov
+                current = dict(store.get("overseer") or {})
+                incoming = body["overseer"]
+                if "enabled" in incoming:
+                    current["enabled"] = bool(incoming["enabled"])
+                if "mode" in incoming:
+                    current["mode"] = "rules_only" if str(incoming.get("mode") or "").lower() == "rules_only" else "strict"
+                if "systemPrompt" in incoming:
+                    current["systemPrompt"] = str(incoming.get("systemPrompt") or "").strip()[:16000]
+                if "unlockApi" in incoming:
+                    current["unlockApi"] = bool(incoming["unlockApi"])
+                if "provider" in incoming:
+                    current["provider"] = str(incoming.get("provider") or "").strip()[:40] or "custom"
+                if "baseUrl" in incoming:
+                    current["baseUrl"] = _normalize_ai_base(str(incoming.get("baseUrl") or "")[:400])
+                if "model" in incoming:
+                    current["model"] = str(incoming.get("model") or "").strip()[:200]
+                if bool(incoming.get("clearApiKey")):
+                    current["apiKey"] = ""
+                    current["hasApiKey"] = False
+                    current["apiKeyHint"] = ""
+                elif str(incoming.get("apiKey") or "").strip():
+                    key = str(incoming["apiKey"]).strip()[:500]
+                    current["apiKey"] = key
+                    current["hasApiKey"] = True
+                    current["apiKeyHint"] = f"{key[:4]}…{key[-2:]}" if len(key) >= 8 else "сохранён"
+                store["overseer"] = current
+            store["subagents"] = subagents
             self._save_local_subagents_store(store)
             handler._send_json(  # type: ignore[attr-defined]
                 200,
                 {
                     "ok": True,
                     "localFallback": True,
-                    "routingMode": store["routingMode"],
+                    "fallbackNotice": notice,
+                    "routingMode": "layered" if store.get("routingMode") == "layered" else "linear",
                     "overseer": self._public_local_overseer(store.get("overseer") or {}),
+                    "limits": self._local_subagent_limits(subagents),
                 },
             )
             return
 
-        m_id = re.fullmatch(r"/api/agent/subagents/(\d+)", path)
-        if m_id and method in ("PATCH", "DELETE"):
-            target_id = int(m_id.group(1))
-            subs = list(store.get("subagents") or [])
-            idx = next((i for i, s in enumerate(subs) if int(s.get("id") or 0) == target_id), -1)
-            if idx < 0:
-                handler._send_json(404, {"error": "Субагент не найден"})  # type: ignore[attr-defined]
+        if path == "/api/agent/subagents" and method == "PUT":
+            nodes = body.get("nodes")
+            if not isinstance(nodes, list) and "routingMode" not in body and "orchestratorPos" not in body:
+                handler._send_json(400, {"error": "Укажите массив узлов дерева nodes, routingMode или orchestratorPos"})  # type: ignore[attr-defined]
                 return
-            if method == "DELETE":
-                subs.pop(idx)
-                store["subagents"] = subs
-                self._save_local_subagents_store(store)
-                handler._send_json(200, {"ok": True, "localFallback": True})  # type: ignore[attr-defined]
+
+            current_version = self._local_subagents_tree_version(subagents, routing_mode)
+            expected_version = str(body.get("expectedVersion") or "").strip()
+            if expected_version and expected_version != current_version and body.get("force") is not True:
+                conflicts = self._local_subagent_tree_conflicts(subagents, nodes if isinstance(nodes, list) else [])
+                handler._send_json(  # type: ignore[attr-defined]
+                    409,
+                    {
+                        "error": "Дерево зависимостей было изменено в другой вкладке. Обновите данные или сохраните принудительно.",
+                        "code": "tree_conflict",
+                        "currentVersion": current_version,
+                        "expectedVersion": expected_version,
+                        "conflicts": conflicts,
+                    },
+                )
                 return
-            item = dict(subs[idx])
-            for k in ("name", "roleTitle", "toolProfile", "color", "isActive", "systemPrompt", "parentSubagentId"):
-                if k in body:
-                    item[k] = body[k]
-            subs[idx] = item
-            store["subagents"] = subs
+
+            next_subagents = [dict(item) for item in subagents]
+            by_id = {_safe_int(item.get("id")): item for item in next_subagents}
+            if isinstance(nodes, list):
+                for update in nodes:
+                    if not isinstance(update, Mapping):
+                        continue
+                    sub_id = _safe_int(update.get("id"))
+                    item = by_id.get(sub_id)
+                    if item is None:
+                        continue
+                    if "isActive" in update:
+                        item["isActive"] = bool(update["isActive"])
+                    if "parentSubagentId" in update:
+                        parent_id = self._local_subagent_parent_id(update.get("parentSubagentId"))
+                        if parent_id == sub_id:
+                            handler._send_json(400, {"error": f"Субагент «{item.get('name') or sub_id}» не может быть родителем самого себя"})  # type: ignore[attr-defined]
+                            return
+                        item["parentSubagentId"] = parent_id
+                    if "orchestratorCanCall" in update:
+                        item["orchestratorCanCall"] = bool(update["orchestratorCanCall"])
+                    if "allowedCallees" in update:
+                        callees = self._local_subagent_callees(update.get("allowedCallees"))
+                        item["allowedCallees"] = [
+                            value for value in callees
+                            if value != str(item.get("slug") or "") and value != str(sub_id)
+                        ]
+                    if "posX" in update:
+                        item["posX"] = self._local_subagent_coord(update.get("posX"))
+                    if "posY" in update:
+                        item["posY"] = self._local_subagent_coord(update.get("posY"))
+                    item["updatedAt"] = self._local_subagent_timestamp()
+
+            try:
+                self._assert_local_subagent_hierarchy(next_subagents)
+            except ValueError as exc:
+                handler._send_json(400, {"error": str(exc)})  # type: ignore[attr-defined]
+                return
+            limits = self._local_subagent_limits(next_subagents)
+            if limits["activeCount"] > limits["maxActive"]:
+                handler._send_json(400, {"error": f"Одновременно может быть активно не более {limits['maxActive']} субагентов (выбрано: {limits['activeCount']})"})  # type: ignore[attr-defined]
+                return
+
+            if "routingMode" in body:
+                store["routingMode"] = "layered" if str(body.get("routingMode") or "").strip().lower() == "layered" else "linear"
+            if "orchestratorPos" in body:
+                raw_pos = body.get("orchestratorPos")
+                raw_pos = raw_pos if isinstance(raw_pos, Mapping) else {}
+                store["orchestratorPos"] = {
+                    "x": self._local_subagent_coord(raw_pos.get("x")),
+                    "y": self._local_subagent_coord(raw_pos.get("y")),
+                }
+            store["subagents"] = next_subagents
             self._save_local_subagents_store(store)
-            handler._send_json(200, {"ok": True, "localFallback": True, "subagent": item})  # type: ignore[attr-defined]
+            final_mode = "layered" if store.get("routingMode") == "layered" else "linear"
+            final_orch_pos = store.get("orchestratorPos") if isinstance(store.get("orchestratorPos"), Mapping) else {}
+            handler._send_json(  # type: ignore[attr-defined]
+                200,
+                {
+                    "ok": True,
+                    "localFallback": True,
+                    "fallbackNotice": notice,
+                    "subagents": [self._public_local_subagent(item) for item in next_subagents],
+                    "routingMode": final_mode,
+                    "orchestratorPos": {
+                        "x": self._local_subagent_coord(final_orch_pos.get("x")),
+                        "y": self._local_subagent_coord(final_orch_pos.get("y")),
+                    },
+                    "overseer": self._public_local_overseer(store.get("overseer") or {}),
+                    "treeVersion": self._local_subagents_tree_version(next_subagents, final_mode),
+                    "limits": self._local_subagent_limits(next_subagents),
+                },
+            )
             return
 
-        handler._send_json(200, {"ok": True, "localFallback": True, "fallbackNotice": notice})  # type: ignore[attr-defined]
+        match = re.fullmatch(r"/api/agent/subagents/(\d+)", path)
+        if match:
+            target_id = int(match.group(1))
+            index = next((i for i, item in enumerate(subagents) if _safe_int(item.get("id")) == target_id), -1)
+            if index < 0:
+                handler._send_json(404, {"error": "Субагент не найден"})  # type: ignore[attr-defined]
+                return
+            target = subagents[index]
+            target_slug = str(target.get("slug") or "")
+
+            if method == "GET":
+                conversations = [
+                    item for item in (self._load_local_conversations_store().get("conversations") or [])
+                    if isinstance(item, Mapping) and item.get("kind") == "subagent" and _safe_int(item.get("subagentId")) == target_id
+                ]
+                runs = [
+                    item for item in (store.get("runs") or [])
+                    if isinstance(item, Mapping) and _safe_int(item.get("subagentId")) == target_id
+                ]
+                handler._send_json(  # type: ignore[attr-defined]
+                    200,
+                    {
+                        "ok": True,
+                        "localFallback": True,
+                        "subagent": self._public_local_subagent(target),
+                        "runs": runs[:60],
+                        "conversations": [{key: value for key, value in item.items() if key != "messages"} for item in conversations[:100]],
+                    },
+                )
+                return
+
+            if method == "DELETE":
+                subagents.pop(index)
+                for item in subagents:
+                    if self._local_subagent_parent_id(item.get("parentSubagentId")) == target_id:
+                        item["parentSubagentId"] = None
+                        item["updatedAt"] = self._local_subagent_timestamp()
+                    callees = self._local_subagent_callees(item.get("allowedCallees"))
+                    filtered = [value for value in callees if value not in {target_slug, str(target_id)}]
+                    if filtered != callees:
+                        item["allowedCallees"] = filtered
+                        item["updatedAt"] = self._local_subagent_timestamp()
+                store["subagents"] = subagents
+                store["runs"] = [item for item in (store.get("runs") or []) if _safe_int(item.get("subagentId")) != target_id]
+                conversation_store = self._load_local_conversations_store()
+                conversation_store["conversations"] = [
+                    item for item in (conversation_store.get("conversations") or [])
+                    if not (item.get("kind") == "subagent" and _safe_int(item.get("subagentId")) == target_id)
+                ]
+                self._save_local_conversations_store(conversation_store)
+                self._save_local_subagents_store(store)
+                handler._send_json(  # type: ignore[attr-defined]
+                    200,
+                    {"ok": True, "localFallback": True, "limits": self._local_subagent_limits(subagents)},
+                )
+                return
+
+            if method == "PATCH":
+                next_item = dict(target)
+                if "name" in body:
+                    next_item["name"] = str(body.get("name") or "").strip()[:120] or str(target.get("name") or "")
+                if "slug" in body and str(body.get("slug") or "").strip():
+                    next_item["slug"] = self._unique_local_subagent_slug(body.get("slug"), subagents, target_id)
+                if "roleTitle" in body:
+                    next_item["roleTitle"] = str(body.get("roleTitle") or "").strip()[:160]
+                if "description" in body:
+                    next_item["description"] = str(body.get("description") or "").strip()[:600]
+                if "systemPrompt" in body:
+                    next_item["systemPrompt"] = str(body.get("systemPrompt") or "").strip()[:16000]
+                if "color" in body:
+                    color = str(body.get("color") or "").strip().lower()
+                    next_item["color"] = color if re.fullmatch(r"#[0-9a-f]{6}", color) else "#8b5cf6"
+                if "isActive" in body:
+                    next_item["isActive"] = bool(body["isActive"])
+                if "parentSubagentId" in body:
+                    parent_id = self._local_subagent_parent_id(body.get("parentSubagentId"))
+                    if parent_id == target_id:
+                        handler._send_json(400, {"error": "Субагент не может быть родителем самого себя"})  # type: ignore[attr-defined]
+                        return
+                    next_item["parentSubagentId"] = parent_id
+                if "orchestratorCanCall" in body:
+                    next_item["orchestratorCanCall"] = bool(body["orchestratorCanCall"])
+                if "allowedCallees" in body:
+                    callees = self._local_subagent_callees(body.get("allowedCallees"))
+                    next_item["allowedCallees"] = [
+                        value for value in callees
+                        if value != str(next_item.get("slug") or "") and value != str(target_id)
+                    ]
+                if "toolProfile" in body:
+                    next_item["toolProfile"] = "full" if str(body.get("toolProfile") or "").lower() == "full" else "restricted"
+                if "posX" in body:
+                    next_item["posX"] = self._local_subagent_coord(body.get("posX"))
+                if "posY" in body:
+                    next_item["posY"] = self._local_subagent_coord(body.get("posY"))
+                if "unlockApi" in body:
+                    next_item["unlockApi"] = bool(body["unlockApi"])
+                if "provider" in body:
+                    next_item["provider"] = str(body.get("provider") or "").strip()[:40] or "custom"
+                if "baseUrl" in body:
+                    next_item["baseUrl"] = _normalize_ai_base(str(body.get("baseUrl") or "")[:400])
+                if "model" in body:
+                    next_item["model"] = str(body.get("model") or "").strip()[:200]
+                if "reasoningMode" in body:
+                    value = str(body.get("reasoningMode") or "default").strip().lower()
+                    next_item["reasoningMode"] = value if value in {"default", "off", "low", "medium", "high", "max"} else "default"
+                if bool(body.get("clearApiKey")):
+                    next_item["apiKey"] = ""
+                    next_item["hasApiKey"] = False
+                    next_item["apiKeyHint"] = ""
+                elif str(body.get("apiKey") or "").strip():
+                    key = str(body["apiKey"]).strip()[:500]
+                    next_item["apiKey"] = key
+                    next_item["hasApiKey"] = True
+                    next_item["apiKeyHint"] = f"{key[:4]}…{key[-2:]}" if len(key) >= 8 else "сохранён"
+
+                active_count = sum(
+                    1 for item in subagents
+                    if _safe_int(item.get("id")) != target_id and bool(item.get("isActive", True))
+                )
+                if bool(next_item.get("isActive", True)) and not bool(target.get("isActive", True)) and active_count >= 10:
+                    handler._send_json(400, {"error": "Одновременно может быть активно не более 10 субагентов"})  # type: ignore[attr-defined]
+                    return
+                proposed = list(subagents)
+                proposed[index] = next_item
+                try:
+                    self._assert_local_subagent_hierarchy(proposed)
+                except ValueError as exc:
+                    handler._send_json(400, {"error": str(exc)})  # type: ignore[attr-defined]
+                    return
+
+                old_slug = target_slug
+                next_slug = str(next_item.get("slug") or "")
+                if next_slug != old_slug:
+                    for item in proposed:
+                        if _safe_int(item.get("id")) == target_id:
+                            continue
+                        callees = self._local_subagent_callees(item.get("allowedCallees"))
+                        if old_slug in callees:
+                            item["allowedCallees"] = [next_slug if value == old_slug else value for value in callees]
+                next_item["updatedAt"] = self._local_subagent_timestamp()
+                store["subagents"] = proposed
+                self._save_local_subagents_store(store)
+                handler._send_json(  # type: ignore[attr-defined]
+                    200,
+                    {
+                        "ok": True,
+                        "localFallback": True,
+                        "subagent": self._public_local_subagent(next_item),
+                        "limits": self._local_subagent_limits(proposed),
+                    },
+                )
+                return
+
+            handler._send_json(405, {"error": "Метод не поддерживается для субагента"})  # type: ignore[attr-defined]
+            return
+
+        handler._send_json(  # type: ignore[attr-defined]
+            501,
+            {
+                "error": "Эта операция с субагентами недоступна в автономном локальном режиме",
+                "localFallback": True,
+                "fallbackNotice": notice,
+            },
+        )
 
     def _load_local_conversations_store(self) -> Dict[str, Any]:
         default_store: Dict[str, Any] = {"nextId": 1, "conversations": []}
