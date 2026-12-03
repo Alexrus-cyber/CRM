@@ -27,6 +27,7 @@ import argparse
 import base64
 import contextlib
 import errno
+import hashlib
 import hmac
 import html
 import http.client
@@ -153,6 +154,7 @@ TIMEOUT = _env_int("AGENT_TIMEOUT", 180, minimum=5)
 HEADER_TIMEOUT = _env_int("AGENT_HEADER_TIMEOUT", 120, minimum=2)
 SSE_WRITE_TIMEOUT = _env_int("AGENT_SSE_WRITE_TIMEOUT", 30, minimum=5)
 APPROVAL_TIMEOUT = _env_int("AGENT_APPROVAL_TIMEOUT", 600, minimum=10)
+CAPTCHA_TIMEOUT = _env_int("AGENT_CAPTCHA_TIMEOUT", 1200, minimum=30, maximum=3600)
 AGENT_HTTP_TOKEN = (
     _LAUNCHER_SECRETS.get("AGENT_HTTP_TOKEN") or os.environ.get("AGENT_HTTP_TOKEN", "")
 ).strip()
@@ -238,6 +240,8 @@ MAX_RAG_CHARS = 2_000_000
 
 PENDING_APPROVALS: Dict[str, Dict[str, Any]] = {}
 APPROVAL_LOCK = threading.Lock()
+PENDING_CAPTCHAS: Dict[str, Dict[str, Any]] = {}
+CAPTCHA_LOCK = threading.Lock()
 _ORIG_URLOPEN = urllib.request.urlopen
 _MODEL_CONN_TLS = threading.local()
 
@@ -490,6 +494,10 @@ SYSTEM_PROMPT = """Ты — умный ИИ-агент внутри CRM (Nova CR
      «Полные инструменты» (`full`) — разрешено; «Урезанные» (`restricted`, по умолчанию) — запрещено.
    - когда пользователь просит «зайди на проект и посмотри, что не так, какие анимации не работают,
      почему не нажимается кнопка / ломается вёрстка» — используй `browse_project` интерактивно шаг за шагом;
+   - CAPTCHA и антибот-проверки никогда не решай автоматически, не отключай и не обходи через OCR, код, API,
+     подмену cookies или сторонние сервисы. BrowserInspector при обнаружении такой проверки приостанавливает
+     запуск и открывает пользователю ручное управление той же вкладкой; продолжай только после того, как
+     пользователь сам пройдёт проверку и браузер подтвердит, что challenge больше не отображается;
    - как только получил нужные результаты осмотра и дальнейшие действия в браузере не требуются, не делай
      лишних повторных проверок: закрой вкладку (`browse_project(action="close")` или `close_after=true` на
      последнем шаге) и сразу переходи к итоговому ответу пользователю.
@@ -1871,11 +1879,17 @@ def run_tool(
     run_state: Optional[Dict[str, Any]] = None,
     on_status: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
+    captcha_fn: Optional[Any] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Выполнить инструмент с учётом Sandbox, уровня доверия и Надсмотрщика безопасности."""
     args = args or {}
     events: List[Dict[str, Any]] = []
     trust = normalize_trust(trust_level)
+    if callable(captcha_fn):
+        if isinstance(tester_ctx, dict):
+            tester_ctx.setdefault("captcha_fn", captcha_fn)
+        if isinstance(subagent_ctx, dict):
+            subagent_ctx.setdefault("captcha_fn", captcha_fn)
 
     caller_kind_raw = str((caller_info or {}).get("agentKind") or "").strip().lower()
     is_subagent_caller = bool(caller_kind_raw == "subagent" or subagent_state is not None)
@@ -2039,6 +2053,7 @@ def run_tool(
                 tester_run_key=run_key,
                 on_status=on_status,
                 cancel_check=cancel_check,
+                captcha_fn=captcha_fn,
             )
         except qa_tools.QaToolError as error:
             raise AgentError(str(error), trace=getattr(error, "trace", None)) from error
@@ -2384,14 +2399,15 @@ def run_tool(
         owns_mgr = browser_manager is None
         mgr = browser_manager or browser_inspector.BrowserSessionManager(sandbox_root=sandbox_root)
         try:
-            return browser_inspector.execute_browse_action(
-                mgr,
-                args,
-                trust_level=("full" if overseer_approved else trust),
-                approval_fn=effective_approval_fn,
-                on_status=on_status,
-                cancel_check=cancel_check,
-            )
+            browser_kwargs: Dict[str, Any] = {
+                "trust_level": ("full" if overseer_approved else trust),
+                "approval_fn": effective_approval_fn,
+                "on_status": on_status,
+                "cancel_check": cancel_check,
+            }
+            if callable(captcha_fn):
+                browser_kwargs["captcha_fn"] = captcha_fn
+            return browser_inspector.execute_browse_action(mgr, args, **browser_kwargs)
         except (browser_inspector.BrowserError, sandbox_mod.SandboxError) as error:
             raise AgentError(str(error), trace=getattr(error, "trace", None)) from error
         finally:
@@ -3247,6 +3263,145 @@ def _count_message_images(messages: List[Dict[str, Any]]) -> int:
         if isinstance(parts, list):
             total += sum(1 for p in parts if isinstance(p, dict) and p.get("type") == "image_url")
     return total
+
+
+def _collect_message_image_urls(messages: List[Dict[str, Any]]) -> List[str]:
+    urls: List[str] = []
+    for msg in messages:
+        parts = msg.get("content")
+        if not isinstance(parts, list):
+            continue
+        for p in parts:
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                img_obj = p.get("image_url")
+                u = img_obj.get("url") if isinstance(img_obj, dict) else None
+                if isinstance(u, str) and u.startswith("data:image/"):
+                    urls.append(u)
+    return urls
+
+
+class _SessionImagesTracker:
+    """Отслеживает, какие изображения активны в контексте модели в течение сеанса."""
+
+    def __init__(self) -> None:
+        self.meta_by_id: Dict[str, Dict[str, Any]] = {}
+        self.order: List[str] = []
+        self.sent_previews: set[str] = set()
+        self.last_sig: Optional[Tuple[Any, ...]] = None
+
+    @staticmethod
+    def _img_id(url: str) -> str:
+        return hashlib.sha256(url.encode("utf-8", "ignore")).hexdigest()[:12]
+
+    def register(
+        self,
+        url: str,
+        *,
+        label: str = "",
+        source: str = "",
+        step: int = 0,
+        role: str = "tool",
+    ) -> str:
+        if not isinstance(url, str) or not url.startswith("data:image/"):
+            return ""
+        img_id = self._img_id(url)
+        if img_id not in self.meta_by_id:
+            self.order.append(img_id)
+            self.meta_by_id[img_id] = {
+                "id": img_id,
+                "url": url,
+                "label": (label or "Изображение")[:120],
+                "source": (source or "Контекст сеанса")[:160],
+                "step": int(step or 0),
+                "role": role,
+                "sizeBytes": len(url),
+            }
+        else:
+            existing = self.meta_by_id[img_id]
+            if label and existing.get("label") in ("", "Изображение"):
+                existing["label"] = label[:120]
+            if source and existing.get("source") in ("", "Контекст сеанса"):
+                existing["source"] = source[:160]
+        return img_id
+
+    def build_event(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        scope: str = "orchestrator",
+        step: int = 0,
+        vision_enabled: bool = True,
+        max_images_per_step: int = 3,
+        actor_name: str = "",
+        run_key: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        cur_urls = _collect_message_image_urls(messages)
+        active_ids: List[str] = []
+        seen_cur: set[str] = set()
+        for url in cur_urls:
+            img_id = self.register(url, label=f"Снимок (шаг {step})" if step else "Изображение", step=step)
+            if img_id and img_id not in seen_cur:
+                seen_cur.add(img_id)
+                active_ids.append(img_id)
+
+        sig = (scope, run_key, tuple(active_ids), bool(vision_enabled), int(max_images_per_step))
+        if sig == self.last_sig:
+            return None
+        self.last_sig = sig
+
+        active_items: List[Dict[str, Any]] = []
+        for img_id in active_ids:
+            m = self.meta_by_id[img_id]
+            item: Dict[str, Any] = {
+                "id": img_id,
+                "label": m["label"],
+                "source": m["source"],
+                "step": m["step"],
+                "role": m["role"],
+                "sizeBytes": m["sizeBytes"],
+                "active": True,
+            }
+            if img_id not in self.sent_previews:
+                item["preview"] = m["url"]
+                self.sent_previews.add(img_id)
+            active_items.append(item)
+
+        evicted_items: List[Dict[str, Any]] = []
+        evict_reason = (
+            "Модель не принимает изображения"
+            if not vision_enabled
+            else "Вытеснено из активного контекста для экономии места / новым снимком"
+        )
+        for img_id in self.order:
+            if img_id in seen_cur:
+                continue
+            m = self.meta_by_id[img_id]
+            ev_item: Dict[str, Any] = {
+                "id": img_id,
+                "label": m["label"],
+                "source": m["source"],
+                "step": m["step"],
+                "role": m["role"],
+                "sizeBytes": m["sizeBytes"],
+                "active": False,
+                "reason": evict_reason,
+            }
+            if img_id not in self.sent_previews:
+                ev_item["preview"] = m["url"]
+                self.sent_previews.add(img_id)
+            evicted_items.append(ev_item)
+
+        return {
+            "scope": scope,
+            "runKey": run_key,
+            "actorName": actor_name,
+            "step": int(step or 0),
+            "visionEnabled": bool(vision_enabled),
+            "maxImagesPerStep": int(max_images_per_step),
+            "images": active_items,
+            "evicted": evicted_items[-12:],
+            "evictedCount": len(evicted_items),
+        }
 
 
 def _trim_images_per_message(messages: List[Dict[str, Any]], max_images: int = 1) -> List[Dict[str, Any]]:
@@ -4892,6 +5047,7 @@ def run_tester_session(
                             run_state=tester_run_state,
                             on_status=_on_tester_tool_status,
                             cancel_check=cancel_check if callable(cancel_check) else None,
+                            captcha_fn=ctx.get("captcha_fn"),
                         )
                     except AgentError as error:
                         t_failed = True
@@ -6499,6 +6655,24 @@ def run_subagent_session(
     empty_reply_nudges = 0
     allow_sub_images = True
     max_sub_images_per_step = 3
+    sub_img_tracker = _SessionImagesTracker()
+    for p in shared_att_imgs[:3]:
+        u = ((p.get("image_url") or {}) if isinstance(p.get("image_url"), dict) else {}).get("url")
+        if isinstance(u, str) and u.startswith("data:image/"):
+            sub_img_tracker.register(u, label="Общее вложение", source=f"Субагент «{sub_name}»", step=0, role="user")
+
+    def _emit_sub_active_images(step_num: int) -> None:
+        ev_img = sub_img_tracker.build_event(
+            sub_messages,
+            scope="subagent",
+            step=step_num,
+            vision_enabled=allow_sub_images,
+            max_images_per_step=max_sub_images_per_step,
+            actor_name=sub_name,
+            run_key=run_key,
+        )
+        if ev_img is not None:
+            _emit("active_images", ev_img)
 
     def _sub_approval_wrapper(req: Dict[str, Any]) -> Dict[str, Any]:
         if approval_fn is None:
@@ -6602,6 +6776,7 @@ def run_subagent_session(
 
             use_tools_for_step = use_tools and not force_no_tools_next
             force_no_tools_next = False
+            _emit_sub_active_images(step_in_chat)
             call_state: Dict[str, Any] = {}
             try:
                 data = call_model(
@@ -6642,10 +6817,12 @@ def run_subagent_session(
                 if img_count > 1 and _is_multi_image_limit_error(detail):
                     max_sub_images_per_step = 1
                     _trim_images_per_message(sub_messages, max_images=1)
+                    _emit_sub_active_images(step_in_chat)
                     continue
                 if img_count > 0 and _is_vision_rejection_error(detail):
                     allow_sub_images = False
                     _strip_old_images(sub_messages, keep_last_n=0)
+                    _emit_sub_active_images(step_in_chat)
                     continue
                 if use_tools and (
                     _parse_context_overflow_error(err_s) is not None
@@ -6661,6 +6838,7 @@ def run_subagent_session(
                 discovered_max_context = int(call_state["max_context"])
             if call_state.get("compacted_messages"):
                 sub_messages[:] = call_state["compacted_messages"]
+                _emit_sub_active_images(step_in_chat)
 
             choices = data.get("choices") or []
             if not choices:
@@ -6843,6 +7021,7 @@ def run_subagent_session(
                         run_state=sub_run_state,
                         on_status=_on_sub_tool_status,
                         cancel_check=cancel_check,
+                        captcha_fn=ctx.get("captcha_fn"),
                     )
                 except AgentError as error:
                     t_failed = True
@@ -6859,11 +7038,25 @@ def run_subagent_session(
                 for ev in t_events:
                     img = ev.pop("_image", None)
                     if isinstance(img, str) and img.startswith("data:image/"):
+                        sub_img_tracker.register(
+                            img,
+                            label=f"Скриншот ({tool_label})",
+                            source=f"Субагент «{sub_name}» · {t_name}",
+                            step=steps,
+                            role="tool",
+                        )
                         captured_imgs.append({"type": "image_url", "image_url": {"url": img}})
                     imgs = ev.pop("_images", None)
                     if isinstance(imgs, list):
                         for item_img in imgs[:3]:
                             if isinstance(item_img, str) and item_img.startswith("data:image/"):
+                                sub_img_tracker.register(
+                                    item_img,
+                                    label=f"Браузер ({tool_label})",
+                                    source=f"Субагент «{sub_name}» · {t_name}",
+                                    step=steps,
+                                    role="tool",
+                                )
                                 captured_imgs.append({"type": "image_url", "image_url": {"url": item_img}})
                     if ev.get("type") == "file":
                         sub_files.append(
@@ -6982,6 +7175,8 @@ def run_subagent_session(
                         "content": [{"type": "text", "text": res_txt}, *img_slice] if img_slice else res_txt,
                     }
                 )
+            if img_slice:
+                _emit_sub_active_images(step_in_chat)
 
             if (
                 step_in_chat >= handoff_steps_threshold
@@ -8189,6 +8384,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
             return
 
+        if route == "/captcha/action":
+            self._handle_captcha_action()
+            return
+
         if route == "/coach":
             body = self._read_json()
             if not body:
@@ -8418,6 +8617,183 @@ class Handler(BaseHTTPRequestHandler):
             stop_ev.set()
             th.join(timeout=0.5)
             self._keepalive_depth = 0
+
+    def await_human_captcha(
+        self,
+        challenge: Dict[str, Any],
+        screenshot: str,
+        session: browser_inspector.BrowserSession,
+        session_id: str,
+    ) -> Dict[str, Any]:
+        """Приостанавливает прогон и отдаёт управление пользователю в той же вкладке браузера."""
+        owner_user_id = int(getattr(self, "_owner_user_id", 0) or 0)
+        if owner_user_id <= 0:
+            return {"completed": False, "note": "Не удалось подтвердить владельца пользовательской сессии"}
+        if not session.is_alive():
+            return {"completed": False, "note": "Сессия браузера завершилась"}
+
+        challenge_id = secrets.token_urlsafe(30)
+        event = threading.Event()
+        entry: Dict[str, Any] = {
+            "event": event,
+            "result": None,
+            "owner_user_id": owner_user_id,
+            "session": session,
+            "session_id": str(session_id or "default")[:80],
+            "action_lock": threading.Lock(),
+            "created_at": time.monotonic(),
+            "expires_at": time.monotonic() + CAPTCHA_TIMEOUT,
+        }
+        with CAPTCHA_LOCK:
+            # Удаляем только старые orphan-записи; активные ожидания обслуживаются своим потоком.
+            now = time.monotonic()
+            for old_id, old_entry in list(PENDING_CAPTCHAS.items()):
+                if float(old_entry.get("expires_at") or 0) <= now:
+                    PENDING_CAPTCHAS.pop(old_id, None)
+            if len(PENDING_CAPTCHAS) >= 8:
+                return {"completed": False, "note": "Слишком много активных ручных проверок CAPTCHA"}
+            PENDING_CAPTCHAS[challenge_id] = entry
+
+        viewport = challenge.get("viewport") if isinstance(challenge.get("viewport"), dict) else {}
+        payload = {
+            "challengeId": challenge_id,
+            "provider": str(challenge.get("provider") or "проверка безопасности сайта")[:100],
+            "title": str(challenge.get("title") or "Сайту нужна ручная проверка")[:160],
+            "url": str(challenge.get("url") or session.current_url or "")[:1200],
+            "viewport": {
+                "width": max(320, min(2560, int(viewport.get("width") or session.width or 1440))),
+                "height": max(320, min(2000, int(viewport.get("height") or session.height or 900))),
+            },
+            "screenshot": screenshot,
+            "instructions": "Пройдите CAPTCHA вручную в снимке браузера. Агент не решает и не обходит проверку автоматически.",
+            "expiresInSeconds": CAPTCHA_TIMEOUT,
+        }
+        try:
+            self.write(sse(payload, "captcha_required"))
+            self.write(sse({"text": "Ожидаю, пока вы вручную пройдёте CAPTCHA в браузерной сессии…"}, "status"))
+            while time.monotonic() < float(entry["expires_at"]):
+                if getattr(self, "_client_disconnected", False):
+                    return {"completed": False, "note": "Клиент закрыл соединение"}
+                if event.wait(timeout=1.0):
+                    result = entry.get("result")
+                    return dict(result) if isinstance(result, dict) else {"completed": False, "note": "Проверка отменена"}
+                if not self._try_write_keepalive(b": keepalive\n\n"):
+                    return {"completed": False, "note": "Клиент закрыл соединение"}
+            return {"completed": False, "note": "Истекло время ожидания ручного прохождения CAPTCHA"}
+        finally:
+            with CAPTCHA_LOCK:
+                if PENDING_CAPTCHAS.get(challenge_id) is entry:
+                    PENDING_CAPTCHAS.pop(challenge_id, None)
+
+    def _handle_captcha_action(self) -> None:
+        body = self._read_json()
+        if not body:
+            self._json(400, {"error": "Некорректный JSON"})
+            return
+        challenge_id = str(body.get("challengeId") or "").strip()
+        action = str(body.get("action") or "").strip().lower()
+        try:
+            owner_user_id = int(body.get("ownerUserId") or 0)
+        except (TypeError, ValueError):
+            owner_user_id = 0
+        if not challenge_id or len(challenge_id) > 100:
+            self._json(400, {"error": "Не указан challengeId"})
+            return
+        if owner_user_id <= 0:
+            self._json(401, {"error": "Не подтверждён пользователь CAPTCHA-сессии"})
+            return
+        with CAPTCHA_LOCK:
+            entry = PENDING_CAPTCHAS.get(challenge_id)
+        if not entry:
+            self._json(404, {"error": "CAPTCHA-сессия не найдена или уже завершена"})
+            return
+        if owner_user_id != int(entry.get("owner_user_id") or 0):
+            self._json(403, {"error": "Нет доступа к этой CAPTCHA-сессии"})
+            return
+        if entry.get("event").is_set():
+            self._json(410, {"error": "CAPTCHA-сессия уже завершена"})
+            return
+        if time.monotonic() >= float(entry.get("expires_at") or 0):
+            entry["result"] = {"completed": False, "note": "Истекло время ожидания CAPTCHA"}
+            entry["event"].set()
+            self._json(410, {"error": "Истекло время ожидания CAPTCHA"})
+            return
+
+        session = entry.get("session")
+        if not isinstance(session, browser_inspector.BrowserSession) or not session.is_alive():
+            entry["result"] = {"completed": False, "note": "Сессия браузера завершилась"}
+            entry["event"].set()
+            self._json(410, {"error": "Сессия браузера завершилась"})
+            return
+
+        allowed_actions = {"refresh", "click", "type", "key", "scroll", "complete", "cancel"}
+        if action not in allowed_actions:
+            self._json(400, {"error": "Доступны только ручные действия refresh, click, type, key, scroll, complete и cancel"})
+            return
+
+        lock = entry.get("action_lock")
+        if lock is None or not hasattr(lock, "acquire") or not lock.acquire(timeout=5.0):
+            self._json(409, {"error": "Браузер занят другим действием, повторите попытку"})
+            return
+        try:
+            if action == "cancel":
+                entry["result"] = {"completed": False, "note": "Пользователь отменил ручное прохождение CAPTCHA"}
+                entry["event"].set()
+                self._json(200, {"ok": True, "cancelled": True})
+                return
+
+            if action == "complete":
+                time.sleep(0.65)
+                challenge = session.detect_human_challenge()
+                if challenge.get("required"):
+                    view = session.manual_view()
+                    self._json(200, {
+                        "ok": True,
+                        "completed": False,
+                        "challengeDetected": True,
+                        "message": "Проверка всё ещё видна. Завершите её в браузере и повторите проверку.",
+                        **view,
+                    })
+                    return
+                entry["result"] = {"completed": True, "note": "Пользователь вручную прошёл проверку"}
+                entry["event"].set()
+                self._json(200, {"ok": True, "completed": True, "message": "Проверка пройдена вручную. Агент продолжает работу."})
+                return
+
+            if action != "refresh":
+                # Не принимаем ввод после успешного challenge — пользователь должен подтвердить продолжение.
+                current = session.detect_human_challenge()
+                if not current.get("required"):
+                    self._json(200, {
+                        "ok": True,
+                        "completed": False,
+                        "challengeDetected": False,
+                        "canContinue": True,
+                        "message": "Проверка больше не обнаруживается. Нажмите «Проверить и продолжить».",
+                        **session.manual_view(),
+                    })
+                    return
+                session.dispatch_manual_action(body)
+                time.sleep(0.12)
+
+            current = session.detect_human_challenge()
+            view = session.manual_view()
+            self._json(200, {
+                "ok": True,
+                "completed": False,
+                "challengeDetected": bool(current.get("required")),
+                "canContinue": not bool(current.get("required")),
+                "message": "" if current.get("required") else "Проверка больше не обнаруживается. Нажмите «Проверить и продолжить».",
+                "provider": str(current.get("provider") or ""),
+                **view,
+            })
+        except browser_inspector.BrowserError as error:
+            self._json(400, {"error": str(error)})
+        except Exception as error:  # noqa: BLE001
+            log(f"сбой ручного CAPTCHA-действия: {traceback.format_exc()}")
+            self._json(500, {"error": f"Не удалось выполнить действие в браузере: {error}"})
+        finally:
+            lock.release()
 
     def await_website_approval(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         approval_id = str(payload.get("approvalId") or uuid.uuid4().hex)
@@ -8952,6 +9328,36 @@ class Handler(BaseHTTPRequestHandler):
         direct_empty_reply_nudges = 0
         allow_agent_images = True
         max_agent_images_per_step = 6 if unlimited_role else 3
+        agent_img_tracker = _SessionImagesTracker()
+        if isinstance(attachments, list):
+            for att_it in (attachments if unlimited_role else attachments[:MAX_ATTACHMENTS]):
+                if not isinstance(att_it, dict):
+                    continue
+                att_img = att_it.get("image")
+                if isinstance(att_img, str) and att_img.startswith("data:image/"):
+                    agent_img_tracker.register(
+                        att_img,
+                        label=str(att_it.get("name") or "Вложение"),
+                        source="Вложение пользователя",
+                        step=0,
+                        role="user",
+                    )
+
+        def _emit_agent_active_images(step_num: int) -> None:
+            ev_img = agent_img_tracker.build_event(
+                messages,
+                scope=agent_role or "orchestrator",
+                step=step_num,
+                vision_enabled=allow_agent_images,
+                max_images_per_step=max_agent_images_per_step,
+                actor_name=(
+                    str(active_subagent_meta.get("name") or "Субагент")
+                    if (agent_role == "subagent" and active_subagent_meta)
+                    else ("Тестировщик" if agent_role == "tester" else "Агент")
+                ),
+            )
+            if ev_img is not None:
+                self.write(sse(ev_img, "active_images"))
         try:
             raw_token_cap = int(body.get("maxRunTokens") or 0)
         except (TypeError, ValueError):
@@ -9038,6 +9444,7 @@ class Handler(BaseHTTPRequestHandler):
                 step_forced_no_tools = force_no_tools_next
                 use_tools_for_step = use_tools and not step_forced_no_tools
                 force_no_tools_next = False
+                _emit_agent_active_images(steps)
                 call_state: Dict[str, Any] = {}
                 try:
                     with self._sse_keepalive():
@@ -9080,6 +9487,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.write(sse({"text": "Оставляю 1 скриншот для модели…"}, "status"))
                         max_agent_images_per_step = 1
                         _trim_images_per_message(messages, max_images=1)
+                        _emit_agent_active_images(steps)
                         continue
                     if (has_multimodal_images() or img_count > 0) and _is_vision_rejection_error(detail):
                         log("модель не принимает картинки — читаю только текст вложений")
@@ -9088,6 +9496,7 @@ class Handler(BaseHTTPRequestHandler):
                         strip_images()
                         _strip_old_images(messages, keep_last_n=0)
                         images = []
+                        _emit_agent_active_images(steps)
                         continue
                     if use_tools and (
                         _parse_context_overflow_error(raw_err) is not None
@@ -9104,6 +9513,7 @@ class Handler(BaseHTTPRequestHandler):
                     discovered_max_context = int(call_state["max_context"])
                 if call_state.get("compacted_messages"):
                     messages[:] = call_state["compacted_messages"]
+                    _emit_agent_active_images(steps)
 
                 choices = data.get("choices") or []
                 if not choices:
@@ -9327,6 +9737,7 @@ class Handler(BaseHTTPRequestHandler):
                                 run_state=run_state,
                                 on_status=_on_tool_status,
                                 cancel_check=_is_disconnected,
+                                captcha_fn=self.await_human_captcha,
                             )
                     except AgentError as error:
                         tool_failed = True
@@ -9402,11 +9813,25 @@ class Handler(BaseHTTPRequestHandler):
                     for event in events:
                         img = event.pop("_image", None)
                         if isinstance(img, str) and img.startswith("data:image/"):
+                            agent_img_tracker.register(
+                                img,
+                                label=f"Скриншот ({tool_label})",
+                                source=name,
+                                step=steps,
+                                role="tool",
+                            )
                             captured_screen_images.append({"type": "image_url", "image_url": {"url": img}})
                         imgs = event.pop("_images", None)
                         if isinstance(imgs, list):
                             for item_img in (imgs if unlimited_role else imgs[:3]):
                                 if isinstance(item_img, str) and item_img.startswith("data:image/"):
+                                    agent_img_tracker.register(
+                                        item_img,
+                                        label=f"Браузер ({tool_label})",
+                                        source=name,
+                                        step=steps,
+                                        role="tool",
+                                    )
                                     captured_screen_images.append({"type": "image_url", "image_url": {"url": item_img}})
                                     has_browser_images = True
                         if event["type"] == "file":
@@ -9590,6 +10015,8 @@ class Handler(BaseHTTPRequestHandler):
                             ),
                         }
                     )
+                if screen_slice:
+                    _emit_agent_active_images(steps)
 
                 if agent_role == "subagent" and steps >= direct_handoff_threshold:
                     sub_disp_name = str((active_subagent_meta or {}).get("name") or "Субагент")

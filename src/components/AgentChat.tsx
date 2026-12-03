@@ -87,6 +87,7 @@ import {
   type OperatorTask,
 } from "./operator/shared";
 import { ApprovalToast } from "./ApprovalToast";
+import { AgentCaptchaPanel, type AgentCaptchaChallenge } from "./agent/AgentCaptchaPanel";
 import { GithubIcon, GithubIntegrationPanel, type GithubAccountPublic } from "./agent/GithubIntegrationPanel";
 import { SubagentsPanel } from "./agent/SubagentsPanel";
 import type {
@@ -686,6 +687,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
 
   // Подтверждение команд/экспорта/вызова Оператора при уровне доверия verified или call_operator.
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [pendingCaptcha, setPendingCaptcha] = useState<AgentCaptchaChallenge | null>(null);
   const [approvalDest, setApprovalDest] = useState("");
   const [approvalTaskDraft, setApprovalTaskDraft] = useState("");
   const [approvalTaskMode, setApprovalTaskMode] = useState<OperatorTaskMode>("copilot");
@@ -2756,6 +2758,35 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
             };
             assistantDraft.actions.push(ovAct);
             patch((t) => ({ ...t, actions: [...t.actions, ovAct] }));
+          } else if (event === "captcha_required") {
+            const viewportPayload =
+              data.viewport && typeof data.viewport === "object"
+                ? (data.viewport as Record<string, unknown>)
+                : {};
+            const challengeId = String(data.challengeId ?? "");
+            if (challengeId) {
+              setPendingCaptcha({
+                challengeId,
+                provider: String(data.provider ?? "Проверка безопасности сайта"),
+                title: String(data.title ?? "Сайту нужна ручная проверка"),
+                url: String(data.url ?? ""),
+                screenshot: String(data.screenshot ?? ""),
+                viewport: {
+                  width: Math.max(320, Number(viewportPayload.width ?? 1440) || 1440),
+                  height: Math.max(320, Number(viewportPayload.height ?? 900) || 900),
+                },
+                instructions: String(data.instructions ?? ""),
+                expiresInSeconds: Number(data.expiresInSeconds ?? 0) || undefined,
+              });
+              setStatus("Агент ждёт, пока вы вручную пройдёте CAPTCHA.");
+              setLiveStatusActor("approval");
+              setActiveLiveActor((previous) => ({
+                ...(previous ?? { name: "Ожидание CAPTCHA", reasoning: "", content: "" }),
+                kind: "approval",
+                name: "Ожидание CAPTCHA",
+                statusText: "Пройдите проверку вручную в той же браузерной сессии.",
+              }));
+            }
           } else if (event === "approval_required") {
             const ghPayload =
               data.github && typeof data.github === "object"
@@ -2883,6 +2914,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
             setActiveLiveActor(null);
             prevActorBeforeOverseerRef.current = null;
             setPendingApproval(null);
+            setPendingCaptcha(null);
             setScreenCapture(null);
             browserRunStartRef.current = 0;
           } else if (event === "action") {
@@ -3022,6 +3054,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
             setActiveLiveActor(null);
             prevActorBeforeOverseerRef.current = null;
             setPendingApproval(null);
+            setPendingCaptcha(null);
             setScreenCapture(null);
             setLiveBrowserLog([]);
             browserRunStartRef.current = 0;
@@ -3063,6 +3096,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
         setActiveLiveActor(null);
         prevActorBeforeOverseerRef.current = null;
         setPendingApproval(null);
+        setPendingCaptcha(null);
         setScreenCapture(null);
         clearLiveBrowserLog();
         assistantDraft.error = "Поток ответа от агента оборвался без завершения";
@@ -3075,6 +3109,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
         setActiveLiveActor(null);
         prevActorBeforeOverseerRef.current = null;
         setPendingApproval(null);
+        setPendingCaptcha(null);
         setScreenCapture(null);
         clearLiveBrowserLog();
         assistantDraft.error = `Агент не отвечает (нет данных по SSE более ${Math.round(SSE_IDLE_TIMEOUT_MS / 1000)} с)`;
@@ -3135,6 +3170,7 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
       }
       setRunning(false);
       setPendingApproval(null);
+      setPendingCaptcha(null);
       setScreenCapture(null);
       setLiveStatusActor(null);
       setActiveLiveActor(null);
@@ -5442,6 +5478,10 @@ export function AgentChat({ userName, unlimited = true }: { userName: string; un
         </div>
       </div>
       </div>
+
+      {pendingCaptcha && (
+        <AgentCaptchaPanel key={pendingCaptcha.challengeId} challenge={pendingCaptcha} onResolved={() => setPendingCaptcha(null)} />
+      )}
 
       {pendingApproval && (
         <ApprovalToast

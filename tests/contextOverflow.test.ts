@@ -181,4 +181,54 @@ describe("Context overflow & max_tokens budget protection", () => {
     expect(typeof upstreamPayloads[1].max_tokens).toBe("number");
     expect(Number(upstreamPayloads[1].max_tokens)).toBeLessThanOrEqual(1_048_576 - 816_971);
   });
+
+  it("помечает неожиданный EOF как ошибку и сохраняет уже полученный ответ", async () => {
+    const fetchMock = vi.fn(async () => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            'data: {"choices":[{"delta":{"content":"Ответ до обрыва"},"finish_reason":null}]}\n\n',
+          ));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { POST } = await import("@/app/api/ai/chat/route");
+    const req = new Request("http://127.0.0.1:3000/api/ai/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-forwarded-for": "127.0.0.1",
+        "x-ai-model": "interrupted-stream-test",
+      },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "Проверь сохранение после обрыва SSE" }],
+        params: {},
+      }),
+    });
+
+    const response = await POST(req);
+    expect(response.status).toBe(200);
+    const frames = (await response.text())
+      .split(/\r?\n\r?\n/)
+      .flatMap((frame) => frame.split(/\r?\n/))
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+    const streamError = frames.find((frame) => typeof frame.error === "string");
+    const done = frames.find((frame) => frame.done === true);
+
+    expect(streamError?.error).toContain("без сигнала окончания");
+    expect(done?.assistantPersisted).toBe(true);
+    const chatId = Number((done?.chat as { id?: number } | undefined)?.id || 0);
+    expect(chatId).toBeGreaterThan(0);
+    const savedMessages = await repo.listAiChatMessages(chatId);
+    expect(savedMessages.some((message) => message.role === "assistant" && message.content === "Ответ до обрыва")).toBe(true);
+  });
 });

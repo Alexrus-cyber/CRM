@@ -338,4 +338,3 @@ def open_crm_stream(
     if urllib.request.urlopen is _ORIG_URLOPEN:
         return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
-

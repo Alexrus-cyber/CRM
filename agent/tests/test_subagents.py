@@ -410,7 +410,7 @@ class SubagentRestrictionsAndTesterOrderTests(unittest.TestCase):
                 "url": "http://127.0.0.1:4100",
                 "replacedCount": 1,
             }
-            with mock.patch("agent.sandbox_mod.run_command", return_value=fake_run):
+            with mock.patch.object(agent_mod.sandbox_mod, "run_command", return_value=fake_run):
                 sub_txt, sub_evs = agent_mod.run_tool(
                     "run_command",
                     {"command": "python -m http.server 4100", "cwd": "app", "background": True},

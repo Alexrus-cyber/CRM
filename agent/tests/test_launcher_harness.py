@@ -3,20 +3,35 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+from unittest.mock import patch
 
-from launcher import crm_client, desktop_window, file_extract, harness_server
+AGENT_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = AGENT_DIR.parent
+for p in (str(REPO_ROOT), str(AGENT_DIR)):
+    if p in sys.path:
+        sys.path.remove(p)
+    sys.path.insert(0, p)
+
+if "agent" in sys.modules and hasattr(sys.modules["agent"], "_SessionImagesTracker"):
+    local_agent = sys.modules["agent"]
+else:
+    from agent import agent as local_agent  # noqa: E402
+from launcher import crm_client, desktop_window, file_extract, harness_server  # noqa: E402
 
 
 class FakeServersMixin:
@@ -166,6 +181,8 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 srv.start()
                 srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
                 srv.settings.crm_session_token = "sess-bearer-123"
+                srv.settings.base_url = f"http://127.0.0.1:{llm_port}/v1"
+                srv.settings.model = "qwen3-vl-8b"
                 # Имитируем удалённый CRM + локальную модель на ПК (чтобы сработала ветка локальной LLM)
                 crm_client.is_local_model_url = lambda url: f":{llm_port}" in url  # type: ignore[assignment]
 
@@ -198,8 +215,26 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 self.assertIn("Думаю...", stream_text)
                 self.assertIn("Ответ локальной модели!", stream_text)
                 self.assertIn('"done": true', stream_text)
+
+                # Пустые/отсутствующие поля формы используют сохранённые настройки launcher,
+                # а не отправляют запрос локальной модели в удалённый CRM.
+                req_saved_chat = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/chat",
+                    data=json.dumps({
+                        "messages": [{"role": "user", "content": "Чат с сохранённой моделью"}],
+                        "settings": {"baseUrl": "", "model": "", "apiKey": ""},
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_saved_chat, timeout=5) as resp:
+                    saved_stream_text = resp.read().decode("utf-8")
+                self.assertIn("Ответ локальной модели!", saved_stream_text)
+                self.assertIn('"done": true', saved_stream_text)
+
                 crm_actions = [c["body"].get("action") for c in recorded_calls if c["target"] == "crm"]
-                self.assertEqual(crm_actions, ["prepare", "record"])
+                self.assertEqual(crm_actions, ["prepare", "record", "prepare", "record"])
+                self.assertEqual(sum(c["target"] == "llm" and c["path"] == "/v1/chat/completions" for c in recorded_calls), 2)
                 self.assertTrue(all(c["auth"] == "Bearer sess-bearer-123" for c in recorded_calls if c["target"] == "crm"))
             finally:
                 crm_client.is_local_model_url = orig_is_local  # type: ignore[assignment]
@@ -560,6 +595,1289 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                     os.environ.pop("CRM_LAUNCHER_CONFIG", None)
                 else:
                     os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_local_subagents_extended_fields_tree_version_and_positions(self) -> None:
+        def old_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            html = b"<!DOCTYPE html><html><body>404 This page could not be found.</body></html>"
+            h.send_response(404)
+            h.send_header("Content-Type", "text/html; charset=utf-8")
+            h.send_header("Content-Length", str(len(html)))
+            h.end_headers()
+            h.wfile.write(html)
+
+        crm_srv, crm_port = self.start_json_server(old_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                srv.start()
+                srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+                srv.settings.crm_session_token = "tok_local_subagents"
+
+                def call(method: str, path: str, payload: Any = None) -> tuple[int, Dict[str, Any]]:
+                    raw = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    headers = {"X-Harness-Token": srv.token}
+                    if raw is not None:
+                        headers["Content-Type"] = "application/json"
+                    request = urllib.request.Request(
+                        f"{srv.base_url()}{path}", data=raw, headers=headers, method=method,
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=5) as response:
+                            return response.status, json.loads(response.read().decode("utf-8"))
+                    except urllib.error.HTTPError as error:
+                        return error.code, json.loads(error.read().decode("utf-8"))
+
+                status, initial = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(initial["orchestratorPos"], {"x": None, "y": None})
+                self.assertEqual(len(initial["treeVersion"]), 16)
+                self.assertEqual(initial["overseer"]["provider"], "custom")
+
+                status, created = call("POST", "/api/agent/subagents", {
+                    "name": "Кодер",
+                    "slug": "api_builder",
+                    "roleTitle": "Backend-разработчик",
+                    "description": "Сервис и тесты",
+                    "toolProfile": "restricted",
+                    "systemPrompt": "Пиши тесты",
+                    "isActive": True,
+                    "parentSubagentId": None,
+                    "orchestratorCanCall": True,
+                    "allowedCallees": ["*"],
+                    "unlockApi": True,
+                    "provider": "custom",
+                    "baseUrl": "127.0.0.1:8888/v1/",
+                    "model": "local-test-model",
+                    "reasoningMode": "high",
+                    "posX": 120.5,
+                    "posY": -45.25,
+                    "apiKey": "initial-local-secret",
+                })
+                self.assertEqual(status, 201)
+                first = created["subagent"]
+                sub_id = first["id"]
+                self.assertEqual(first["slug"], "api-builder")
+                self.assertEqual(first["toolProfile"], "restricted")
+                self.assertEqual(first["reasoningMode"], "high")
+                self.assertTrue(first["hasApiKey"])
+                self.assertNotIn("apiKey", first)
+                self.assertEqual(first["posX"], 120.5)
+                self.assertEqual(first["posY"], -45.2)
+
+                status, second_created = call("POST", "/api/agent/subagents", {
+                    "name": "Тестировщик",
+                    "parentSubagentId": sub_id,
+                    "allowedCallees": [first["slug"]],
+                    "systemPrompt": "Проверяй",
+                })
+                self.assertEqual(status, 201)
+                second_id = second_created["subagent"]["id"]
+
+                status, settings = call("PATCH", "/api/agent/subagents", {
+                    "routingMode": "layered",
+                    "overseer": {"enabled": True, "mode": "rules_only", "provider": "local"},
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(settings["routingMode"], "layered")
+                self.assertEqual(settings["overseer"]["mode"], "rules_only")
+
+                status, before_tree = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(before_tree["limits"]["activeCount"], 2)
+                self.assertEqual(before_tree["subagents"][0]["apiKeyHint"], "init…et")
+                version = before_tree["treeVersion"]
+                version_rows = []
+                for item in sorted(before_tree["subagents"], key=lambda row: row["id"]):
+                    callees_key = "|".join(sorted(str(value).strip().lower() for value in item["allowedCallees"]))
+                    version_rows.append("~".join((
+                        str(item["id"]),
+                        "1" if item["isActive"] else "0",
+                        str(item["parentSubagentId"] or 0),
+                        "1" if item["orchestratorCanCall"] else "0",
+                        callees_key,
+                    )))
+                version_rows.append("mode:layered")
+                expected_version = hashlib.sha256("\n".join(version_rows).encode("utf-8")).hexdigest()[:16]
+                self.assertEqual(version, expected_version)
+                nodes = [
+                    {
+                        "id": sub_id, "isActive": True, "parentSubagentId": None,
+                        "orchestratorCanCall": True, "allowedCallees": ["*"], "posX": 480, "posY": 260,
+                    },
+                    {
+                        "id": second_id, "isActive": True, "parentSubagentId": sub_id,
+                        "orchestratorCanCall": True, "allowedCallees": [first["slug"]], "posX": 690, "posY": 410,
+                    },
+                ]
+                status, saved_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": nodes,
+                    "routingMode": "layered",
+                    "orchestratorPos": {"x": 90, "y": 55},
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(saved_tree["orchestratorPos"], {"x": 90, "y": 55})
+                self.assertEqual(saved_tree["subagents"][0]["posX"], 480)
+                self.assertEqual(saved_tree["subagents"][1]["posY"], 410)
+                # Позиции косметические и не меняют semantic treeVersion.
+                self.assertEqual(saved_tree["treeVersion"], version)
+                status, persisted_tree = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(persisted_tree["orchestratorPos"], {"x": 90, "y": 55})
+                self.assertEqual(persisted_tree["subagents"][0]["posX"], 480)
+                self.assertEqual(persisted_tree["subagents"][1]["posY"], 410)
+
+                status, self_parent_patch = call("PATCH", f"/api/agent/subagents/{sub_id}", {"parentSubagentId": sub_id})
+                self.assertEqual(status, 400)
+                self.assertIn("родителем самого себя", self_parent_patch["error"])
+
+                status, self_parent_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "parentSubagentId": sub_id}],
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 400)
+                self.assertIn("родителем самого себя", self_parent_tree["error"])
+
+                changed_nodes = [{"id": sub_id, "orchestratorCanCall": False}]
+                status, changed_tree = call("PUT", "/api/agent/subagents", {
+                    "nodes": changed_nodes,
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 200)
+                self.assertNotEqual(changed_tree["treeVersion"], version)
+
+                status, conflict = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "isActive": False}],
+                    "expectedVersion": version,
+                })
+                self.assertEqual(status, 409)
+                self.assertEqual(conflict["code"], "tree_conflict")
+                self.assertTrue(any(item["field"] == "isActive" for item in conflict["conflicts"]))
+
+                status, forced = call("PUT", "/api/agent/subagents", {
+                    "nodes": [{"id": sub_id, "isActive": False}],
+                    "expectedVersion": version,
+                    "force": True,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(forced["limits"]["activeCount"], 1)
+
+                status, patched = call("PATCH", f"/api/agent/subagents/{sub_id}", {
+                    "description": "Обновлённое описание",
+                    "toolProfile": "full",
+                    "provider": "openai",
+                    "baseUrl": "https://api.example.test/v1/",
+                    "model": "test-model",
+                    "reasoningMode": "off",
+                    "apiKey": "replacement-local-secret",
+                    "posX": -1999.96,
+                    "posY": 9000,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(patched["subagent"]["description"], "Обновлённое описание")
+                self.assertEqual(patched["subagent"]["toolProfile"], "full")
+                self.assertEqual(patched["subagent"]["posX"], -2000)
+                self.assertEqual(patched["subagent"]["posY"], 8000)
+                self.assertTrue(patched["subagent"]["hasApiKey"])
+                self.assertNotIn("apiKey", patched["subagent"])
+
+                status, conversation = call("POST", "/api/agent/conversations", {
+                    "kind": "subagent", "subagentId": sub_id, "title": "Контекстный чат",
+                })
+                self.assertEqual(status, 201)
+                conv_id = conversation["conversation"]["id"]
+                status, _ = call("POST", f"/api/agent/conversations/{conv_id}/messages", {
+                    "role": "assistant", "content": "Локальный ответ",
+                })
+                self.assertEqual(status, 201)
+                status, selected = call(
+                    "GET", f"/api/agent/subagents?subagentId={sub_id}&conversationId={conv_id}&onlyConversation=1",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(selected["selectedConversation"]["messages"][0]["content"], "Локальный ответ")
+
+                status, cleared = call("PATCH", f"/api/agent/subagents/{sub_id}", {"clearApiKey": True})
+                self.assertEqual(status, 200)
+                self.assertFalse(cleared["subagent"]["hasApiKey"])
+
+                status, _ = call("DELETE", f"/api/agent/subagents/{sub_id}")
+                self.assertEqual(status, 200)
+                status, after_delete = call("GET", "/api/agent/subagents")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(after_delete["subagents"]), 1)
+                self.assertIsNone(after_delete["subagents"][0]["parentSubagentId"])
+                self.assertEqual(after_delete["subagents"][0]["allowedCallees"], [])
+                self.assertEqual(after_delete["conversations"], [])
+            finally:
+                srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_autonomous_sandbox_crud_download_preview_and_transcripts_without_agent(self) -> None:
+        def old_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            html = b"<!DOCTYPE html><html><body>404 This page could not be found.</body></html>"
+            h.send_response(404)
+            h.send_header("Content-Type", "text/html; charset=utf-8")
+            h.send_header("Content-Length", str(len(html)))
+            h.end_headers()
+            h.wfile.write(html)
+
+        crm_srv, crm_port = self.start_json_server(old_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            ws_dir = Path(tmp) / "workspace"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.set_value("chat_agent", "workspace", str(ws_dir))
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_sb"
+            try:
+                srv.start()
+
+                # Создаём проект прямо в legacy sandbox чтобы проверить синхронизацию
+                legacy_proj = ws_dir / ".crm_agent_sandbox" / "demo_site"
+                legacy_proj.mkdir(parents=True, exist_ok=True)
+                (legacy_proj / "index.html").write_text("<html><body><a href='/about'>Hello Sandbox</a></body></html>", encoding="utf-8")
+                (legacy_proj / "about.txt").write_text("info", encoding="utf-8")
+
+                # 1. GET /api/ai/agent/sandbox работает автономно, даже если Агент не запущен
+                req = urllib.request.Request(f"{srv.base_url()}/api/ai/agent/sandbox", headers={"X-Harness-Token": srv.token})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sb = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(sb.get("agentRunning"))
+                self.assertEqual(sb.get("totalProjects"), 1)
+                self.assertEqual(sb.get("projectsCount"), 1)
+                self.assertEqual(sb["projects"][0]["name"], "demo_site")
+                self.assertGreaterEqual(sb.get("totalFiles", 0), 2)
+
+                # 2. Preview: редирект на /demo_site/ без слеша сохраняет ?ht=... и HTML переписывается
+                class NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+
+                opener = urllib.request.build_opener(NoRedirect)
+                req_no_slash = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent/sandbox/preview/demo_site?ht={urllib.parse.quote(srv.token)}"
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx302:
+                    opener.open(req_no_slash, timeout=5)
+                self.assertEqual(ctx302.exception.code, 302)
+                loc = ctx302.exception.headers.get("Location") or ""
+                self.assertIn("/api/ai/agent/sandbox/preview/demo_site/", loc)
+                self.assertIn(f"ht={urllib.parse.quote(srv.token)}", loc)
+
+                req_idx = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent/sandbox/preview/demo_site/?ht={urllib.parse.quote(srv.token)}"
+                )
+                with urllib.request.urlopen(req_idx, timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("Hello Sandbox", html)
+
+                # 3. Скачивание одного файла и ZIP-архива проекта
+                req_dl = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent/sandbox?download=demo_site/about.txt",
+                    headers={"X-Harness-Token": srv.token},
+                )
+                with urllib.request.urlopen(req_dl, timeout=5) as resp:
+                    self.assertEqual(resp.read(), b"info")
+
+                # 4. Локальные стенограммы (/api/agent/transcripts при 404 CRM) и write_transcript в Sandbox
+                req_tr = urllib.request.Request(
+                    f"{srv.base_url()}/api/agent/transcripts",
+                    data=json.dumps({"title": "Сессия 1", "content": "Текст переписки", "fileName": "s1.md"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_tr, timeout=5) as resp:
+                    tr_res = json.loads(resp.read().decode("utf-8"))
+                tid = tr_res["transcript"]["id"]
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{srv.base_url()}/api/agent/transcripts/{tid}", headers={"X-Harness-Token": srv.token}),
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.read().decode("utf-8"), "Текст переписки")
+
+                # 5. Удаление файла из Sandbox работает автономно
+                req_del = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent/sandbox",
+                    data=json.dumps({"action": "delete", "path": "demo_site/about.txt"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_del, timeout=5) as resp:
+                    del_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(del_res.get("ok"))
+
+                # 6. stop_process при остановленном агенте и невалидном pid не падает с 500
+                req_stop = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent/sandbox",
+                    data=json.dumps({"action": "stop_process", "pid": "not-an-int"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_stop:
+                    urllib.request.urlopen(req_stop, timeout=5)
+                self.assertEqual(ctx_stop.exception.code, 503)
+            finally:
+                srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_chat_rename_patch_overlay_and_error_protection_with_keepalive(self) -> None:
+        import http.client
+
+        chats_db = [{"id": 10, "title": "Старый заголовок", "updatedAt": "2026-01-01T00:00:00Z"}]
+
+        def legacy_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/api/ai/chats" and method == "GET":
+                raw = json.dumps({"chats": chats_db}, ensure_ascii=False).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path.startswith("/api/ai/chats/") and method == "PATCH":
+                # Старый CRM не поддерживает PATCH -> отдаёт 405
+                raw = json.dumps({"error": "Method Not Allowed"}).encode("utf-8")
+                h.send_response(405)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/api/boom-html":
+                html = b"<html><body>Internal Server Error</body></html>"
+                h.send_response(500)
+                h.send_header("Content-Type", "text/html")
+                h.send_header("Content-Length", str(len(html)))
+                h.end_headers()
+                h.wfile.write(html)
+                return
+            raw = json.dumps({"ok": True}).encode("utf-8")
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        crm_srv, crm_port = self.start_json_server(legacy_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_keep"
+            srv.settings.crm_profile = {"user": {"id": 7}}
+            try:
+                srv.start()
+                parsed_base = urllib.parse.urlparse(srv.base_url())
+                conn = http.client.HTTPConnection(parsed_base.hostname, parsed_base.port, timeout=5)
+
+                # Несколько последовательных запросов по ОДНОМУ Keep-Alive соединению
+                conn.request(
+                    "PATCH",
+                    "/api/ai/chats/10",
+                    body=json.dumps({"title": "Мой переименованный чат"}, ensure_ascii=False).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                )
+                r1 = conn.getresponse()
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(r1.status, 200)
+                self.assertTrue(d1.get("localTitle"))
+
+                # Второй запрос по тому же keep-alive сокету должен вернуть уже новое название
+                conn.request("GET", "/api/ai/chats", headers={"X-Harness-Token": srv.token})
+                r2 = conn.getresponse()
+                d2 = json.loads(r2.read().decode("utf-8"))
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(d2["chats"][0]["title"], "Мой переименованный чат")
+
+                # Запрос с некорректным телом и последующий запрос на тот же keep-alive не ломают соединение
+                conn.request(
+                    "POST",
+                    "/api/ai/agent/coach",
+                    body=b"{not json",
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                )
+                r3 = conn.getresponse()
+                d3 = json.loads(r3.read().decode("utf-8"))
+                self.assertEqual(r3.status, 400)
+                self.assertIn("JSON", d3.get("error", ""))
+
+                # HTML-500 проксируется как понятный JSON, а не пустое тело/HTML
+                conn.request("GET", "/api/boom-html", headers={"X-Harness-Token": srv.token})
+                r4 = conn.getresponse()
+                d4 = json.loads(r4.read().decode("utf-8"))
+                self.assertEqual(r4.status, 500)
+                self.assertIn("HTTP 500", d4.get("error", ""))
+                conn.close()
+            finally:
+                srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_agent_run_persists_generated_files_into_sandbox_downloads(self) -> None:
+        def fake_agent_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/run":
+                payload = json.dumps({
+                    "type": "file",
+                    "name": "отчёт.txt",
+                    "mime": "text/plain",
+                    "data": base64.b64encode("Готовый отчёт".encode("utf-8")).decode("ascii"),
+                }, ensure_ascii=False)
+                sse = (
+                    f"event: action\ndata: {payload}\n\n"
+                    'event: done\ndata: {"ok": true, "usage": {"prompt": 5, "completion": 5, "total": 10}}\n\n'
+                ).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Content-Length", str(len(sse)))
+                h.end_headers()
+                h.wfile.write(sse)
+                return
+
+        def fake_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/api/launcher/agent/prepare":
+                resp = {"ok": True, "payload": {"settings": {"baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini"}, "subagents": [], "routingMode": "linear"}}
+            else:
+                resp = {"ok": True}
+            raw = json.dumps(resp).encode("utf-8")
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        ag_srv, ag_port = self.start_json_server(fake_agent_handler)
+        crm_srv, crm_port = self.start_json_server(fake_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            ws_dir = Path(tmp) / "ws"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.workspace = str(ws_dir)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_ag"
+            srv._agent_port = ag_port
+            try:
+                srv.start()
+                req = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent",
+                    data=json.dumps({"messages": [{"role": "user", "content": "Сделай файл"}]}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sse_out = resp.read().decode("utf-8")
+                self.assertIn('"sandboxPath": "downloads/отчёт.txt"', sse_out)
+                saved = srv._sandbox_root() / "downloads" / "отчёт.txt"
+                self.assertTrue(saved.is_file())
+                self.assertEqual(saved.read_text(encoding="utf-8"), "Готовый отчёт")
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_local_rag_import_folder_prefs_and_agent_params(self) -> None:
+        captured_runs: List[Dict[str, Any]] = []
+
+        def fake_agent_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/run":
+                captured_runs.append(json.loads(body.decode("utf-8") or "{}"))
+                sse = 'event: done\ndata: {"ok": true, "text": "Готово"}\n\n'.encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Content-Length", str(len(sse)))
+                h.end_headers()
+                h.wfile.write(sse)
+                return
+
+        def legacy_crm_404_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            raw = json.dumps({"error": "Not found"}).encode("utf-8")
+            h.send_response(404)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        ag_srv, ag_port = self.start_json_server(fake_agent_handler)
+        crm_srv, crm_port = self.start_json_server(legacy_crm_404_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            cfg_path = Path(tmp) / "settings.json"
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(cfg_path)
+            rag_src = Path(tmp) / "docs_src"
+            rag_src.mkdir(parents=True, exist_ok=True)
+            (rag_src / "manual.md").write_text("Секретный код развёртывания: KRONOS-991.\nИнструкция по запуску.", encoding="utf-8")
+            (rag_src / "empty.bin").write_bytes(b"\x00\x01\x02")
+
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_rag"
+            srv.settings.crm_profile = {"user": {"id": 11}}
+            srv._agent_port = ag_port
+            srv.set_folder_picker(lambda: str(rag_src))
+            try:
+                srv.start()
+
+                # 1. Импорт папки в RAG при 404 CRM переключается на локальный RAG
+                req_imp = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/rag/import-folder",
+                    data=b"{}",
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_imp, timeout=5) as resp:
+                    imp_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(imp_data["ok"])
+                self.assertTrue(imp_data["localFallback"])
+                self.assertEqual(imp_data["filesIndexed"], 1)
+                fid = imp_data["folder"]["id"]
+
+                # 2. Поиск в локальной RAG папке
+                req_s = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/rag/search",
+                    data=json.dumps({"folderId": fid, "query": "KRONOS"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_s, timeout=5) as resp:
+                    s_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(s_data["hits"]), 1)
+                self.assertIn("KRONOS-991", s_data["hits"][0]["text"])
+
+                # 3. Стойкое сохранение настроек агента (включая maxSteps=0, reasoning, temperature)
+                req_p = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/prefs",
+                    data=json.dumps({
+                        "harnessState": {
+                            "agentSettings": {
+                                "reasoning": "high",
+                                "maxSteps": 0,
+                                "temperature": 0.25,
+                                "systemPrompt": "Отвечай кратко",
+                                "contextSource": "rag",
+                                "ragFolderId": fid,
+                            }
+                        }
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_p, timeout=5) as resp:
+                    p_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(p_data["harnessState"]["agentSettings"]["maxSteps"], 0)
+                self.assertEqual(p_data["harnessState"]["agentSettings"]["reasoning"], "high")
+                self.assertEqual(p_data["harnessState"]["agentSettings"]["temperature"], 0.25)
+
+                # 4. Запуск Агента с fallback prepare передаёт params, systemPrompt, unlimited и RAG
+                req_run = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent",
+                    data=json.dumps({
+                        "messages": [{"role": "user", "content": "Какой код KRONOS?"}],
+                        "params": {"reasoning": "high", "temperature": 0.25},
+                        "systemPrompt": "Отвечай кратко",
+                        "maxSteps": 0,
+                        "ragFolderId": fid,
+                        "ragChunks": 5,
+                        "githubEnabled": False,
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_run, timeout=5) as resp:
+                    resp.read()
+
+                self.assertEqual(len(captured_runs), 1)
+                run_payload = captured_runs[0]
+                self.assertEqual(run_payload["params"]["reasoning"], "high")
+                self.assertEqual(run_payload["params"]["temperature"], 0.25)
+                self.assertEqual(run_payload["systemPrompt"], "Отвечай кратко")
+                self.assertEqual(run_payload["maxSteps"], 0)
+                self.assertTrue(run_payload["unlimited"])
+                self.assertIn("KRONOS-991", run_payload["context"]["ragContext"])
+
+                # 5. Проверяем, что после перезапуска сервера настройки Агента не сбросились
+                srv.shutdown()
+                srv2 = harness_server.HarnessServer(port=0)
+                try:
+                    srv2.start()
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{srv2.base_url()}/api/app/state", headers={"X-Harness-Token": srv2.token}),
+                        timeout=5,
+                    ) as resp:
+                        st2 = json.loads(resp.read().decode("utf-8"))
+                    ag_saved = st2["harnessState"]["agentSettings"]
+                    self.assertEqual(ag_saved["maxSteps"], 0)
+                    self.assertEqual(ag_saved["reasoning"], "high")
+                    self.assertEqual(ag_saved["temperature"], 0.25)
+                    self.assertEqual(ag_saved["systemPrompt"], "Отвечай кратко")
+                finally:
+                    srv2.shutdown()
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_native_system_notifications_require_explicit_opt_in(self) -> None:
+        calls: List[Tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            previous_config = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                with patch("launcher.notification_service.is_supported", return_value=True), patch(
+                    "launcher.notification_service.notify",
+                    side_effect=lambda title, message: calls.append((title, message)),
+                ):
+                    srv.start()
+                    state_req = urllib.request.Request(
+                        f"{srv.base_url()}/api/app/state",
+                        headers={"X-Harness-Token": srv.token},
+                    )
+                    with urllib.request.urlopen(state_req, timeout=5) as response:
+                        state = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(state["nativeNotificationsAvailable"])
+                    self.assertFalse(state["harnessState"].get("desktopNotificationsEnabled", False))
+
+                    def post(path: str, payload: Dict[str, Any]) -> urllib.request.Request:
+                        return urllib.request.Request(
+                            f"{srv.base_url()}{path}",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={
+                                "X-Harness-Token": srv.token,
+                                "Content-Type": "application/json",
+                            },
+                            method="POST",
+                        )
+
+                    with self.assertRaises(urllib.error.HTTPError) as blocked:
+                        urllib.request.urlopen(
+                            post("/api/app/notification", {"title": "CRM", "message": "New message"}),
+                            timeout=5,
+                        )
+                    self.assertEqual(blocked.exception.code, 403)
+                    blocked.exception.close()
+                    self.assertEqual(calls, [])
+
+                    with urllib.request.urlopen(
+                        post("/api/app/prefs", {"harnessState": {"desktopNotificationsEnabled": True}}),
+                        timeout=5,
+                    ) as response:
+                        saved = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(saved["harnessState"]["desktopNotificationsEnabled"])
+
+                    with urllib.request.urlopen(
+                        post("/api/app/notification", {"title": "CRM", "message": "New message"}),
+                        timeout=5,
+                    ) as response:
+                        self.assertTrue(json.loads(response.read().decode("utf-8"))["ok"])
+                    self.assertEqual(calls, [("CRM", "New message")])
+            finally:
+                srv.shutdown()
+                if previous_config is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = previous_config
+
+    def test_team_ui_icons_are_centered(self) -> None:
+        css_path = Path(__file__).resolve().parents[2] / "launcher" / "ui" / "styles.css"
+        css = css_path.read_text(encoding="utf-8")
+
+        def declarations_for(selector: str) -> str:
+            marker = f"{selector} {{"
+            start = css.find(marker)
+            self.assertGreaterEqual(start, 0, f"missing CSS rule: {selector}")
+            end = css.find("}", start)
+            self.assertGreater(end, start, f"unterminated CSS rule: {selector}")
+            return css[start + len(marker):end]
+
+        centered_icons = (
+            ".btn",
+            ".team-search > span",
+            ".team-search > button",
+            ".team-nav-icon",
+            ".team-avatar",
+            ".team-chat-symbol",
+            ".team-attach-btn, .team-send-btn",
+        )
+        for selector in centered_icons:
+            with self.subTest(selector=selector):
+                declarations = declarations_for(selector)
+                self.assertIn("align-items: center", declarations)
+                self.assertIn("justify-content: center", declarations)
+        self.assertIn("align-items: center", declarations_for(".team-compose"))
+
+    def test_local_github_fallback_and_clipboard_external(self) -> None:
+        from unittest.mock import patch
+
+        agent_calls: List[Dict[str, Any]] = []
+
+        def fake_agent_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            payload = json.loads(body.decode("utf-8") or "{}") if body else {}
+            agent_calls.append({"path": path, "body": payload})
+            if path == "/health":
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/github/sync":
+                raw = json.dumps({"ok": True, "synced": True, "path": "github/dev-user/app"}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/run":
+                sse = 'event: done\ndata: {"ok": true, "text": "Готово"}\n\n'.encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Content-Length", str(len(sse)))
+                h.end_headers()
+                h.wfile.write(sse)
+                return
+
+        def crm_404(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            raw = json.dumps({"error": "Not found"}).encode("utf-8")
+            h.send_response(404)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        ag_srv, ag_port = self.start_json_server(fake_agent_handler)
+        crm_srv, crm_port = self.start_json_server(crm_404)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_gh"
+            srv.settings.crm_profile = {"user": {"id": 12}}
+            srv._agent_port = ag_port
+
+            def fake_gh_get(endpoint: str, token: str, timeout: float = 15.0):
+                if endpoint == "/user":
+                    return {"login": "dev-user", "name": "Developer", "avatar_url": ""}, {"x-oauth-scopes": "repo"}
+                if endpoint.startswith("/user/repos"):
+                    return [{"id": 1, "full_name": "dev-user/app", "owner": {"login": "dev-user"}, "name": "app", "default_branch": "main", "private": False}], {}
+                if endpoint.startswith("/repos/dev-user/app/branches"):
+                    return [{"name": "main", "protected": False, "commit": {"sha": "abc"}}, {"name": "feat/rag", "protected": False, "commit": {"sha": "def"}}], {}
+                if endpoint.startswith("/repos/dev-user/app/git/trees/"):
+                    return {"tree": [{"type": "blob", "path": "README.md"}, {"type": "blob", "path": "src/main.py"}]}, {}
+                return {}, {}
+
+            try:
+                srv.start()
+                with patch.object(harness_server.HarnessServer, "_gh_api_get", side_effect=fake_gh_get):
+                    # 1. Подключение по токену (токен шифруется и не утекает в GET)
+                    req_conn = urllib.request.Request(
+                        f"{srv.base_url()}/api/github/connection",
+                        data=json.dumps({"token": "ghp_test_token_123"}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_conn, timeout=5) as resp:
+                        conn_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(conn_res["connected"])
+                    self.assertEqual(conn_res["account"]["login"], "dev-user")
+                    self.assertNotIn("token", conn_res["account"])
+
+                    # 2. Загрузка веток и сохранение выбранной ветки
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{srv.base_url()}/api/github/repos/dev-user/app/branches", headers={"X-Harness-Token": srv.token}),
+                        timeout=5,
+                    ) as resp:
+                        br_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual([b["name"] for b in br_res["branches"]], ["main", "feat/rag"])
+
+                    req_patch = urllib.request.Request(
+                        f"{srv.base_url()}/api/github/connection",
+                        data=json.dumps({"selectedOwner": "dev-user", "selectedRepo": "app", "selectedBranch": "feat/rag", "enabled": True}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="PATCH",
+                    )
+                    with urllib.request.urlopen(req_patch, timeout=5) as resp:
+                        patch_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(patch_res["account"]["selectedBranch"], "feat/rag")
+
+                    # 3. Синхронизация ветки передаёт токен и ветку в agent /github/sync
+                    req_sync = urllib.request.Request(
+                        f"{srv.base_url()}/api/github/sync",
+                        data=json.dumps({"owner": "dev-user", "repo": "app", "branch": "feat/rag"}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_sync, timeout=5) as resp:
+                        sync_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(sync_res["ok"])
+                    self.assertEqual(sync_res["fileCount"], 2)
+                    self.assertTrue(sync_res["sandboxSynced"])
+                    sync_calls = [c for c in agent_calls if c["path"] == "/github/sync"]
+                    self.assertEqual(len(sync_calls), 1)
+                    self.assertEqual(sync_calls[0]["body"]["branch"], "feat/rag")
+                    self.assertEqual(sync_calls[0]["body"]["token"], "ghp_test_token_123")
+
+                    # 4. Запуск Агента в режиме "GitHub ветка" (ragFolderId=0) передаёт github без RAG
+                    req_run = urllib.request.Request(
+                        f"{srv.base_url()}/api/ai/agent",
+                        data=json.dumps({
+                            "messages": [{"role": "user", "content": "Проверь ветку"}],
+                            "ragFolderId": 0,
+                            "githubEnabled": True,
+                            "githubOwner": "dev-user",
+                            "githubRepo": "app",
+                            "githubBranch": "feat/rag",
+                        }).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_run, timeout=5) as resp:
+                        resp.read()
+                    run_calls = [c for c in agent_calls if c["path"] == "/run"]
+                    self.assertEqual(len(run_calls), 1)
+                    self.assertEqual(run_calls[0]["body"]["github"]["branch"], "feat/rag")
+                    self.assertEqual(run_calls[0]["body"]["github"]["repo"], "app")
+                    self.assertEqual((run_calls[0]["body"].get("context") or {}).get("ragContext") or "", "")
+
+                    # 5. Отключение GitHub
+                    req_del = urllib.request.Request(
+                        f"{srv.base_url()}/api/github/connection",
+                        headers={"X-Harness-Token": srv.token},
+                        method="DELETE",
+                    )
+                    with urllib.request.urlopen(req_del, timeout=5) as resp:
+                        self.assertFalse(json.loads(resp.read().decode("utf-8"))["connected"])
+
+                # 6. Буфер обмена и защита open-external
+                with (
+                    patch.object(harness_server, "_write_system_clipboard", return_value=True),
+                    patch.object(harness_server, "_read_system_clipboard", return_value="вставлено-из-пк"),
+                ):
+                    req_cw = urllib.request.Request(
+                        f"{srv.base_url()}/api/app/clipboard",
+                        data=json.dumps({"text": "привет"}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_cw, timeout=5) as resp:
+                        self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+                    with urllib.request.urlopen(
+                        urllib.request.Request(f"{srv.base_url()}/api/app/clipboard", headers={"X-Harness-Token": srv.token}),
+                        timeout=5,
+                    ) as resp:
+                        self.assertEqual(json.loads(resp.read().decode("utf-8"))["text"], "вставлено-из-пк")
+
+                with patch.object(harness_server.webbrowser, "open", return_value=True) as wb_open:
+                    req_ok_ext = urllib.request.Request(
+                        f"{srv.base_url()}/api/app/open-external",
+                        data=json.dumps({"url": "https://github.com/settings/tokens/new"}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok_ext, timeout=5) as resp:
+                        self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+                    self.assertTrue(wb_open.called)
+
+                    req_bad_ext = urllib.request.Request(
+                        f"{srv.base_url()}/api/app/open-external",
+                        data=json.dumps({"url": "https://evil.example/phish"}).encode("utf-8"),
+                        headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                        urllib.request.urlopen(req_bad_ext, timeout=5)
+                    self.assertEqual(ctx403.exception.code, 403)
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_save_file_endpoint_sandbox_fallback_and_desktop_window(self) -> None:
+        from types import SimpleNamespace
+        from launcher import desktop_window
+
+        def fake_agent_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path.startswith("/sandbox/download"):
+                # Эмулируем 400 от старого агента, когда файл лежит только в локальном downloads/
+                raw = json.dumps({"error": "Файл не найден"}).encode("utf-8")
+                h.send_response(400)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+
+        def fake_crm_handler(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/api/agent/file/42":
+                blob = b"PNGDATA_OPERATOR"
+                h.send_response(200)
+                h.send_header("Content-Type", "image/png")
+                h.send_header("Content-Disposition", "attachment; filename=\"screen.png\"; filename*=UTF-8''%D1%81%D0%BA%D1%80%D0%B8%D0%BD%201.png")
+                h.send_header("Content-Length", str(len(blob)))
+                h.end_headers()
+                h.wfile.write(blob)
+                return
+            raw = json.dumps({"error": "Not found"}).encode("utf-8")
+            h.send_response(404)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        ag_srv, ag_port = self.start_json_server(fake_agent_handler)
+        crm_srv, crm_port = self.start_json_server(fake_crm_handler)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            ws_dir = Path(tmp) / "ws"
+            out_dir = Path(tmp) / "saved_out"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            srv = harness_server.HarnessServer(port=0)
+            srv.settings.workspace = str(ws_dir)
+            srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+            srv.settings.crm_session_token = "tok_dl"
+            srv._agent_port = ag_port
+
+            dl_dir = srv._sandbox_root() / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / "отчёт.txt").write_text("Локальный файл sandbox", encoding="utf-8")
+
+            # Создаём локальную стенограмму через API
+            try:
+                srv.start()
+                req_tr = urllib.request.Request(
+                    f"{srv.base_url()}/api/agent/transcripts",
+                    data=json.dumps({"title": "Диалог 1", "fileName": "chat-1.md", "content": "# Стенограмма\nТекст"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_tr, timeout=5) as resp:
+                    tr_id = json.loads(resp.read().decode("utf-8"))["transcript"]["id"]
+
+                # 1. GET /api/ai/agent/sandbox?download=отчёт.txt проваливается в локальный downloads/ даже при HTTP 400 от агента
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{srv.base_url()}/api/ai/agent/sandbox?download={urllib.parse.quote('отчёт.txt')}",
+                        headers={"X-Harness-Token": srv.token},
+                    ),
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read().decode("utf-8"), "Локальный файл sandbox")
+
+                # 2. POST /api/app/save-file сохраняет по sandboxPath через диалог
+                saved_names: List[str] = []
+
+                def _saver(default_name: str) -> str:
+                    saved_names.append(default_name)
+                    return str(out_dir / default_name)
+
+                srv.set_file_saver(_saver)
+
+                req_sb = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"sandboxPath": "отчёт.txt", "name": "отчёт.txt"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_sb, timeout=5) as resp:
+                    r_sb = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_sb["ok"])
+                self.assertEqual((out_dir / "отчёт.txt").read_text(encoding="utf-8"), "Локальный файл sandbox")
+
+                # 3. Если в sandbox файла нет, но есть dataBase64 — сохраняется из dataBase64
+                req_b64 = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({
+                        "sandboxPath": "missing_on_disk.txt",
+                        "name": "fallback.txt",
+                        "dataBase64": base64.b64encode(b"FROM_BASE64").decode("ascii"),
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_b64, timeout=5) as resp:
+                    r_b64 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_b64["ok"])
+                self.assertEqual((out_dir / "fallback.txt").read_bytes(), b"FROM_BASE64")
+
+                # 4. Скачивание локальной стенограммы по url (/api/agent/transcripts/<id>?ht=...)
+                req_tr_dl = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"url": f"/api/agent/transcripts/{tr_id}?ht={srv.token}", "name": "chat-1.md"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_tr_dl, timeout=5) as resp:
+                    r_tr = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_tr["ok"])
+                self.assertEqual((out_dir / "chat-1.md").read_text(encoding="utf-8"), "# Стенограмма\nТекст")
+
+                # 5. Скачивание вложения Оператора с CRM с UTF-8 именем из Content-Disposition
+                req_op_dl = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"url": f"/api/agent/file/42?ht={srv.token}"}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_op_dl, timeout=5) as resp:
+                    r_op = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(r_op["ok"])
+                self.assertEqual(r_op["name"], "скрин 1.png")
+                self.assertEqual((out_dir / "скрин 1.png").read_bytes(), b"PNGDATA_OPERATOR")
+
+                # 6. Отмена пользователем в диалоге ("") возвращает cancelled=True
+                srv.set_file_saver(lambda _name: "")
+                req_cancel = urllib.request.Request(
+                    f"{srv.base_url()}/api/app/save-file",
+                    data=json.dumps({"name": "a.txt", "dataBase64": base64.b64encode(b"x").decode("ascii")}).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_cancel, timeout=5) as resp:
+                    r_cancel = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(r_cancel["ok"])
+                self.assertTrue(r_cancel["cancelled"])
+
+                # 7. Проверка pywebview ALLOW_DOWNLOADS и нативного save_file_dialog
+                calls: List[Tuple[Any, Dict[str, Any]]] = []
+
+                class _FakeWin:
+                    def create_file_dialog(self, mode: Any, **kwargs: Any) -> str:
+                        calls.append((mode, kwargs))
+                        return str(out_dir / kwargs.get("save_filename", "out.bin"))
+
+                fake_win = _FakeWin()
+                fake_wv = SimpleNamespace(
+                    settings={},
+                    FileDialog=SimpleNamespace(SAVE=30, FOLDER=20),
+                    windows=[fake_win],
+                    create_window=lambda *a, **kw: fake_win,
+                    start=lambda **kw: desktop_window.save_file_dialog("doc.pdf", initial_dir=str(out_dir)),
+                )
+                with patch.dict(sys.modules, {"webview": fake_wv}):
+                    self.assertTrue(desktop_window.open_with_pywebview("http://127.0.0.1:1/", "Test"))
+                self.assertTrue(fake_wv.settings.get("ALLOW_DOWNLOADS"))
+                self.assertEqual(calls[0][0], 30)
+                self.assertEqual(calls[0][1]["save_filename"], "doc.pdf")
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+    def test_session_images_tracker_prepare_attachments_and_streaming_scroll_ui(self) -> None:
+        # 1. _SessionImagesTracker отслеживает активные и вытесненные картинки без дублей preview
+        tracker = local_agent._SessionImagesTracker()
+        img1 = "data:image/png;base64,AAAA1111"
+        img2 = "data:image/png;base64,BBBB2222"
+        tracker.register(img1, label="Вложение 1", source="Вложение пользователя", step=0, role="user")
+
+        msgs: List[Dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Посмотри"},
+                    {"type": "image_url", "image_url": {"url": img1}},
+                ],
+            }
+        ]
+        ev1 = tracker.build_event(msgs, scope="orchestrator", step=1, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev1)
+        assert ev1 is not None
+        self.assertEqual(len(ev1["images"]), 1)
+        self.assertEqual(ev1["images"][0]["label"], "Вложение 1")
+        self.assertEqual(ev1["images"][0].get("preview"), img1)
+        self.assertEqual(ev1["evictedCount"], 0)
+
+        # Повтор с тем же составом — не шлёт лишний SSE кадр
+        ev_same = tracker.build_event(msgs, scope="orchestrator", step=1, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNone(ev_same)
+
+        # На шаге 2 img1 вытесняется новым скриншотом img2
+        local_agent._strip_old_images(msgs, keep_last_n=0)
+        tracker.register(img2, label="Браузер (browse_project)", source="browse_project", step=2, role="tool")
+        msgs.append({"role": "user", "content": [{"type": "text", "text": "Скрин"}, {"type": "image_url", "image_url": {"url": img2}}]})
+        ev2 = tracker.build_event(msgs, scope="orchestrator", step=2, vision_enabled=True, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev2)
+        assert ev2 is not None
+        self.assertEqual(len(ev2["images"]), 1)
+        self.assertEqual(ev2["images"][0]["label"], "Браузер (browse_project)")
+        self.assertEqual(ev2["images"][0].get("preview"), img2)
+        self.assertEqual(ev2["evictedCount"], 1)
+        self.assertEqual(ev2["evicted"][0]["label"], "Вложение 1")
+        self.assertNotIn("preview", ev2["evicted"][0])  # preview уже был отправлен ранее
+
+        # При отключении vision на шаге 2 активных становится 0
+        local_agent._strip_old_images(msgs, keep_last_n=0)
+        ev3 = tracker.build_event(msgs, scope="orchestrator", step=2, vision_enabled=False, max_images_per_step=3, actor_name="Агент")
+        self.assertIsNotNone(ev3)
+        assert ev3 is not None
+        self.assertFalse(ev3["visionEnabled"])
+        self.assertEqual(len(ev3["images"]), 0)
+        self.assertEqual(ev3["evictedCount"], 2)
+
+        # 2. _fallback_prepare_agent сохраняет attachments, а /api/ai/agent прокидывает active_images SSE
+        def crm_ok(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            raw = json.dumps({"ok": True}).encode("utf-8")
+            if path == "/api/ai/settings":
+                raw = json.dumps({"settings": {"baseUrl": "https://api.openai.com/v1", "model": "gpt-4o"}}).encode("utf-8")
+            elif path == "/api/launcher/agent/prepare":
+                h.send_response(404)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", "2")
+                h.end_headers()
+                h.wfile.write(b"{}")
+                return
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        seen_agent_run: List[Dict[str, Any]] = []
+
+        def fake_agent(h: BaseHTTPRequestHandler, method: str, path: str, body: bytes) -> None:
+            if path == "/health":
+                raw = json.dumps({"ok": True, "workspace": "."}).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+                return
+            if path == "/run":
+                seen_agent_run.append(json.loads(body.decode("utf-8")))
+                sse_body = (
+                    f"event: active_images\ndata: {json.dumps(ev1, ensure_ascii=False)}\n\n"
+                    f"event: done\ndata: {json.dumps({'text': 'Готово'})}\n\n"
+                ).encode("utf-8")
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                h.send_header("Content-Length", str(len(sse_body)))
+                h.end_headers()
+                h.wfile.write(sse_body)
+                return
+            h.send_response(404)
+            h.end_headers()
+
+        crm_srv, crm_port = self.start_json_server(crm_ok)
+        ag_srv, ag_port = self.start_json_server(fake_agent)
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_cfg = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                srv.start()
+                srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
+                srv.settings.crm_session_token = "tok_img_test"
+                srv._agent_port = ag_port
+
+                prep = srv._fallback_prepare_agent({
+                    "messages": [{"role": "user", "content": "Проверь скрин"}],
+                    "attachments": [{"name": "screen.png", "image": img1, "note": ""}],
+                })
+                self.assertEqual(len(prep["payload"]["attachments"]), 1)
+                self.assertEqual(prep["payload"]["attachments"][0]["image"], img1)
+
+                req = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/agent",
+                    data=json.dumps({
+                        "messages": [{"role": "user", "content": "Проверь скрин"}],
+                        "attachments": [{"name": "screen.png", "image": img1}],
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sse_text = resp.read().decode("utf-8")
+                self.assertIn("event: active_images", sse_text)
+                self.assertIn("Вложение 1", sse_text)
+                self.assertEqual(seen_agent_run[0]["attachments"][0]["image"], img1)
+            finally:
+                srv.shutdown()
+                ag_srv.shutdown()
+                crm_srv.shutdown()
+                if prev_cfg is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
+
+        # 3. Проверка инвариантов UI для скролла раздумий и отображения активных картинок
+        ui_dir = REPO_ROOT / "launcher" / "ui"
+        css_txt = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        app_txt = (ui_dir / "app.js").read_text(encoding="utf-8")
+        ag_txt = (ui_dir / "tab_agent.js").read_text(encoding="utf-8")
+        chat_txt = (ui_dir / "tab_chat.js").read_text(encoding="utf-8")
+        self.assertIn("overscroll-behavior: contain", css_txt)
+        self.assertIn("overflow-anchor: none", css_txt)
+        for fn in ("captureReasoningScroll", "bindAndRestoreReasoningScroll", "syncReasoningBodyScroll", "openImageModal"):
+            self.assertIn(fn, app_txt)
+        self.assertIn("updateAgentStreamingInPlace", ag_txt)
+        self.assertIn("ag-session-images-bar", ag_txt)
+        self.assertIn('ev === "active_images"', ag_txt)
+        self.assertIn("updateChatStreamingInPlace", chat_txt)
+        self.assertIn("chat-session-images-bar", chat_txt)
 
 
 if __name__ == "__main__":

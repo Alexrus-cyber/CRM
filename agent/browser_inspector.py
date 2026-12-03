@@ -1836,6 +1836,7 @@ KEY_MAP: Dict[str, Tuple[str, str, int]] = {
     "tab": ("Tab", "Tab", 9),
     "space": (" ", "Space", 32),
     "backspace": ("Backspace", "Backspace", 8),
+    "delete": ("Delete", "Delete", 46),
     "arrowdown": ("ArrowDown", "ArrowDown", 40),
     "arrowup": ("ArrowUp", "ArrowUp", 38),
     "arrowleft": ("ArrowLeft", "ArrowLeft", 37),
@@ -1866,6 +1867,54 @@ def _sleep_interruptible(seconds: float, cancel_check: Optional[Any] = None) -> 
         if remaining <= 0:
             break
         time.sleep(min(0.1, remaining))
+
+
+CAPTCHA_DETECT_JS = r"""
+(() => {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden" && Number(s.opacity || 1) > 0.02;
+  };
+  const visibleMatches = (selector) => {
+    try { return [...document.querySelectorAll(selector)].some(visible); } catch { return false; }
+  };
+  const frames = [...document.querySelectorAll("iframe")].filter(visible);
+  const captchaFrame = frames.find((frame) => /captcha|recaptcha|hcaptcha|turnstile|challenge-platform/i.test(
+    `${frame.src || ""} ${frame.title || ""}`
+  ));
+  const challengeSelectors = [
+    ".g-recaptcha", ".h-captcha", ".cf-turnstile", "#challenge-form",
+    "#challenge-stage", "#challenge-running", "#captcha-container",
+    "[data-cf-challenge]", "[data-testid*='captcha' i]"
+  ].join(",");
+  const widgetVisible = visibleMatches(challengeSelectors);
+  const url = String(location.href || "");
+  const host = String(location.hostname || "").toLowerCase();
+  const title = String(document.title || "").slice(0, 160);
+  const text = String(document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 1800);
+  const humanPrompt = /verify (that )?you are (a )?human|prove you are human|complete (the )?(security|verification) check|captcha required|solve (the )?captcha|security challenge/i.test(text);
+  const cloudflarePage = /cloudflare|cf-challenge/i.test(host + " " + url) &&
+    (/just a moment|checking your browser|verify you are human|challenge/i.test(title + " " + text));
+  const required = Boolean(captchaFrame || widgetVisible || cloudflarePage || humanPrompt);
+  let provider = "unknown";
+  const evidence = `${captchaFrame?.src || ""} ${captchaFrame?.title || ""} ${host} ${url} ${title}`.toLowerCase();
+  if (/recaptcha|google.com\/recaptcha/.test(evidence)) provider = "reCAPTCHA";
+  else if (/hcaptcha/.test(evidence)) provider = "hCaptcha";
+  else if (/turnstile|cloudflare|cf-challenge/.test(evidence)) provider = "Cloudflare Turnstile / challenge";
+  else if (required) provider = "проверка безопасности сайта";
+  return {
+    required,
+    provider,
+    url,
+    title,
+    viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0, deviceScaleFactor: window.devicePixelRatio || 1 },
+    reason: required ? "Страница показывает CAPTCHA или проверку безопасности." : ""
+  };
+})()
+""";
 
 
 class BrowserSession:
@@ -2263,6 +2312,103 @@ class BrowserSession:
             )
             _sleep_interruptible(clamped_wait / 1000.0, cancel_check)
         self.current_url = url
+
+    def detect_human_challenge(self) -> Dict[str, Any]:
+        """Обнаруживает видимый CAPTCHA/security-check, не пытаясь его решать или обходить."""
+        cdp = self.ensure_cdp()
+        result = cdp.evaluate(CAPTCHA_DETECT_JS, await_promise=False, timeout=5.0)
+        return result if isinstance(result, dict) else {"required": False}
+
+    def manual_view(self) -> Dict[str, Any]:
+        """Снимок и метрики той же вкладки для ручного взаимодействия пользователя."""
+        cdp = self.ensure_cdp()
+        metrics = cdp.evaluate(
+            "({url:location.href,title:document.title||'',viewport:{width:innerWidth||0,height:innerHeight||0,deviceScaleFactor:devicePixelRatio||1}})",
+            await_promise=False,
+            timeout=5.0,
+        )
+        if not isinstance(metrics, dict):
+            metrics = {}
+        viewport = metrics.get("viewport") if isinstance(metrics.get("viewport"), dict) else {}
+        width = int(viewport.get("width") or self.width or 1440)
+        height = int(viewport.get("height") or self.height or 900)
+        return {
+            "screenshot": self.capture_screenshot(),
+            "url": str(metrics.get("url") or self.current_url or "")[:1200],
+            "title": str(metrics.get("title") or "")[:160],
+            "viewport": {"width": max(320, min(2560, width)), "height": max(320, min(2000, height))},
+        }
+
+    def dispatch_manual_action(self, action: Dict[str, Any]) -> None:
+        """Применяет только пользовательские pointer/keyboard/scroll события к открытой вкладке."""
+        cdp = self.ensure_cdp()
+        view = cdp.evaluate(
+            "({width:innerWidth||0,height:innerHeight||0})",
+            await_promise=False,
+            timeout=5.0,
+        )
+        if not isinstance(view, dict):
+            view = {}
+        width = max(320, min(2560, int(view.get("width") or self.width or 1440)))
+        height = max(320, min(2000, int(view.get("height") or self.height or 900)))
+
+        def coordinate(raw: Any, limit: int, name: str) -> int:
+            if isinstance(raw, bool):
+                raise BrowserError(f"Координата {name} должна быть числом")
+            try:
+                value = int(float(raw))
+            except (TypeError, ValueError, OverflowError) as err:
+                raise BrowserError(f"Координата {name} должна быть числом") from err
+            if value < 0 or value >= limit:
+                raise BrowserError(f"Координата {name} вне границ окна браузера")
+            return value
+
+        kind = str(action.get("action") or "").strip().lower()
+        if kind == "refresh":
+            return
+        if kind == "click":
+            x = coordinate(action.get("x"), width, "x")
+            y = coordinate(action.get("y"), height, "y")
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "none"}, timeout=4.0)
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}, timeout=4.0)
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}, timeout=4.0)
+            return
+        if kind == "type":
+            text = str(action.get("text") or "")
+            if not text or len(text) > 1000:
+                raise BrowserError("Введите текст длиной от 1 до 1000 символов")
+            cdp.call("Input.insertText", {"text": text}, timeout=5.0)
+            return
+        if kind == "key":
+            key_raw = str(action.get("key") or "").strip()
+            allowed = {
+                "enter", "tab", "escape", "esc", "space", "backspace", "delete",
+                "arrowdown", "arrowup", "arrowleft", "arrowright", "home", "end",
+                "pagedown", "pageup",
+            }
+            if key_raw.lower() not in allowed:
+                raise BrowserError("Разрешены только Enter, Tab, Escape, Space, Backspace, Delete, стрелки, Home и End")
+            key_val, code_val, vk = KEY_MAP.get(key_raw.lower(), ("Delete", "Delete", 46))
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key_val, "code": code_val, "windowsVirtualKeyCode": vk}, timeout=4.0)
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key_val, "code": code_val, "windowsVirtualKeyCode": vk}, timeout=4.0)
+            return
+        if kind == "scroll":
+            x = coordinate(action.get("x", width // 2), width, "x")
+            y = coordinate(action.get("y", height // 2), height, "y")
+            try:
+                delta_y = int(action.get("deltaY") or 0)
+            except (TypeError, ValueError) as err:
+                raise BrowserError("deltaY должен быть числом") from err
+            delta_y = max(-1000, min(1000, delta_y))
+            if delta_y == 0:
+                raise BrowserError("Укажите ненулевое значение deltaY для прокрутки")
+            cdp.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": delta_y},
+                timeout=4.0,
+            )
+            return
+        raise BrowserError("Разрешены действия refresh, click, type, key и scroll")
 
     _SCREENSHOT_COOLDOWN_SEC = 45.0
 
@@ -2807,6 +2953,7 @@ def execute_browse_action(
     approval_fn: Optional[Any] = None,
     on_status: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
+    captcha_fn: Optional[Any] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Точка входа инструмента `browse_project`."""
     _check_cancelled(cancel_check)
@@ -3058,12 +3205,43 @@ def execute_browse_action(
                 sh_kw["started_at"] = started_at
             return session.capture_screenshot(**sh_kw)
 
+        def _pause_for_human_captcha() -> None:
+            challenge = session.detect_human_challenge()
+            if not isinstance(challenge, dict) or challenge.get("required") is not True:
+                return
+            provider = str(challenge.get("provider") or "проверка безопасности сайта")
+            if not callable(captcha_fn):
+                raise BrowserError(
+                    f"На странице обнаружена CAPTCHA ({provider}). Автоматически решать или обходить её нельзя; "
+                    "нужно попросить пользователя пройти проверку вручную."
+                )
+            screenshot = _capture_shot()
+            if not screenshot.startswith("data:image/"):
+                raise BrowserError(
+                    "Обнаружена CAPTCHA, но браузер не смог показать страницу пользователю. "
+                    "Проверка не выполнялась автоматически."
+                )
+            emit_status(f"Обнаружена CAPTCHA ({provider}) — жду ручного прохождения пользователем…")
+            decision = captcha_fn(
+                {**challenge, "provider": provider},
+                screenshot,
+                session,
+                session_id,
+            )
+            if not isinstance(decision, dict) or not decision.get("completed"):
+                note = str((decision or {}).get("note") or "проверка не завершена") if isinstance(decision, dict) else "проверка не завершена"
+                raise BrowserError(f"Пользователь не завершил CAPTCHA: {note}")
+            if session.detect_human_challenge().get("required"):
+                raise BrowserError("CAPTCHA всё ещё отображается. Продолжение остановлено до ручного прохождения проверки.")
+            emit_status("Пользователь прошёл CAPTCHA вручную — продолжаю работу в той же сессии браузера…")
+
         if raw_action == "open":
             if not target_url:
                 raise BrowserError("Для action='open' укажите url (например http://127.0.0.1:8123) или sandbox_project")
             if (width, height) != (session.width, session.height):
                 _set_vp(width, height)
             _navigate_session(target_url, wait_ms)
+            _pause_for_human_captcha()
             audit_data = _audit_session()
             shot = _capture_shot() if args.get("capture_screenshot", True) else ""
             emit_status("Формирую отчёт по результатам осмотра…")
@@ -3093,6 +3271,9 @@ def execute_browse_action(
                 raise BrowserError("Сначала откройте проект: browse_project(action='open', url='...' или sandbox_project='...')")
 
         cdp = session.ensure_cdp()
+        # Если challenge возник между двумя вызовами инструмента, сначала отдаём вкладку человеку.
+        # В частности, это не позволяет агентскому `evaluate` скрыть/удалить виджет до ручного прохождения.
+        _pause_for_human_captcha()
         action_note = ""
         delta_actions = ("click", "hover", "scroll", "wait", "inspect_animations", "resize")
         before_audit = (
@@ -3233,6 +3414,7 @@ def execute_browse_action(
             eval_result = _eval_cdp(cdp, script[:8000], await_promise=await_promise, timeout=8.0)
             action_note = "Выполнен инспектирующий скрипт"
 
+        _pause_for_human_captcha()
         audit_data = _audit_session()
         if raw_action in ("click", "hover", "scroll", "wait", "inspect_animations", "resize"):
             delta = compare_animation_snapshots(before_audit.get("dom") or {}, audit_data.get("dom") or {})
