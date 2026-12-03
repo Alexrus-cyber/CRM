@@ -64,15 +64,15 @@ function desktopNotificationUi(ctx) {
   const label = permission === "granted"
     ? "✓ Уведомления включены"
     : permission === "denied"
-      ? "Уведомления заблокированы"
+      ? "↗ Как включить уведомления"
       : permission === "unavailable"
         ? "Только уведомления в приложении"
-        : "♧ Включить уведомления";
+        : "♧ Запросить разрешение";
   const title = permission === "unavailable"
     ? "Эта оконная оболочка не поддерживает системные уведомления. Непрочитанные сообщения отмечаются счётчиками, а при открытом окне показываются всплывающие уведомления."
     : permission === "denied"
-      ? "Разрешение заблокировано браузером или системой; нажмите для подсказки по альтернативам."
-      : "Разрешить системные уведомления о сообщениях";
+      ? "Уведомления заблокированы. Нажмите, чтобы увидеть, как разрешить их вручную."
+      : "Нажмите, чтобы запросить разрешение на системные уведомления о сообщениях";
   return { permission, label, title };
 }
 
@@ -89,6 +89,7 @@ export function mountTeamTab(root, ctx) {
     generalBotIds: [],
     unread: {},
     roomUnread: {},
+    replyingBots: new Map(),
     target: { type: "general", id: 0 },
     messages: [],
     lastId: 0,
@@ -112,6 +113,7 @@ export function mountTeamTab(root, ctx) {
     searchTimer: null,
     filter: "",
     draft: "",
+    draftRevision: 0,
     pendingFile: null,
     messageScrollTop: 0,
     messageStickToBottom: true,
@@ -121,12 +123,32 @@ export function mountTeamTab(root, ctx) {
   };
 
   const targetKey = (target = state.target) => `${target.type}:${target.id}`;
+  const metadataViewSignature = () => JSON.stringify({
+    me: state.me,
+    users: state.users,
+    canCreate: state.canCreate,
+    rooms: state.rooms,
+    bots: state.bots,
+    generalBotIds: state.generalBotIds,
+    canConfigureBots: state.canConfigureBots,
+    metadataWarnings: state.metadataWarnings,
+  });
   const currentRoom = () => state.rooms.find((room) => room.id === state.target.id) || null;
   const currentPeer = () => [...state.users, ...state.bots.map((bot) => ({
     id: bot.userId, name: bot.name, position: bot.position, role: "bot", isBot: true,
     avatarColor: bot.avatarColor, avatarUrl: bot.avatarUrl, email: "", bio: bot.bio,
   }))].find((user) => user.id === state.target.id) || null;
   const currentBot = () => state.bots.find((bot) => bot.userId === state.target.id) || null;
+  const activeChatBots = () => {
+    if (state.target.type === "general") {
+      return state.bots.filter((bot) => bot.isActive && state.generalBotIds.includes(bot.userId));
+    }
+    if (state.target.type === "room") {
+      const members = new Set((currentRoom()?.members || []).map((member) => Number(member.userId) || 0));
+      return state.bots.filter((bot) => bot.isActive && members.has(bot.userId));
+    }
+    return [];
+  };
 
   function title() {
     if (state.target.type === "room") return currentRoom()?.name || "Групповой чат";
@@ -149,6 +171,7 @@ export function mountTeamTab(root, ctx) {
     if (input) input.value = "";
     if (fileInput) fileInput.value = "";
     state.draft = "";
+    state.draftRevision += 1;
     state.pendingFile = null;
   }
 
@@ -175,6 +198,7 @@ export function mountTeamTab(root, ctx) {
   }
 
   async function refreshMetadata() {
+    const beforeRenderSignature = metadataViewSignature();
     let targetReset = false;
     try {
       const results = await Promise.allSettled([
@@ -253,7 +277,8 @@ export function mountTeamTab(root, ctx) {
         state.roomReaders = [];
         targetReset = true;
       }
-      render();
+      if (targetReset || beforeRenderSignature !== metadataViewSignature()) render();
+      else updateUnreadBadges();
       if (targetReset) void loadMessages({ full: true });
     } catch (err) {
       showToast(err.message || "Не удалось загрузить команду и чаты", "error");
@@ -446,9 +471,48 @@ export function mountTeamTab(root, ctx) {
     button.title = ui.title;
   }
 
+  function updateBotTypingIndicator() {
+    const indicator = root.querySelector("#team-bot-typing");
+    if (!indicator) return;
+    const currentConversation = targetKey();
+    const names = [...new Set(
+      [...state.replyingBots.values()]
+        .filter((request) => request.conversationKey === currentConversation)
+        .map((request) => state.bots.find((bot) => bot.userId === request.botUserId)?.name || "Модель-бот"),
+    )];
+    indicator.hidden = names.length === 0;
+    indicator.innerHTML = names.length
+      ? `<span class="team-bot-typing-dot"></span><span>${esc(names.join(", "))} печатает…</span>`
+      : "";
+  }
+
   function render() {
     const oldMessages = root.querySelector("#team-messages");
     const oldInput = root.querySelector("#team-message-input");
+    const focusedElement = document.activeElement;
+    let focusSnapshot = null;
+    if (
+      focusedElement &&
+      root.contains(focusedElement) &&
+      focusedElement.id &&
+      (focusedElement.tagName === "TEXTAREA" || (focusedElement.tagName === "INPUT" && focusedElement.type !== "file"))
+    ) {
+      let selectionStart = null;
+      let selectionEnd = null;
+      let selectionDirection = "none";
+      try {
+        selectionStart = focusedElement.selectionStart;
+        selectionEnd = focusedElement.selectionEnd;
+        selectionDirection = focusedElement.selectionDirection || "none";
+      } catch { /* некоторые типы input не поддерживают выделение текста */ }
+      focusSnapshot = {
+        id: focusedElement.id,
+        selectionStart,
+        selectionEnd,
+        selectionDirection,
+        scrollTop: focusedElement.scrollTop,
+      };
+    }
     root.querySelectorAll("[data-team-scroll-key]").forEach((element) => {
       const key = element.getAttribute("data-team-scroll-key");
       if (key) state.navScrollTops[key] = element.scrollTop;
@@ -463,6 +527,7 @@ export function mountTeamTab(root, ctx) {
     const filter = state.filter.trim().toLowerCase();
     const members = state.users.filter((user) => user.id !== state.me.id && (!filter || [user.name, user.email, user.position].some((v) => String(v || "").toLowerCase().includes(filter))));
     const bots = state.bots.filter((bot) => !filter || [bot.name, bot.model, bot.position].some((v) => String(v || "").toLowerCase().includes(filter)));
+    const filteredRooms = state.rooms.filter((item) => !filter || [item.name, item.description].some((value) => String(value || "").toLowerCase().includes(filter)));
     const room = currentRoom();
     const peer = currentPeer();
     const bot = currentBot();
@@ -473,7 +538,7 @@ export function mountTeamTab(root, ctx) {
         ? (bot ? `${bot.position || "ИИ-модель"}${bot.model ? ` · ${bot.model}` : ""}` : `${peer?.position || peer?.email || "Сотрудник"}`)
         : `${state.users.length} участников${state.generalBotIds.length ? ` · ботов: ${state.generalBotIds.length}` : ""}`;
     const activeGeneral = state.target.type === "general";
-    const chats = state.rooms.map((item) => `
+    const chats = filteredRooms.map((item) => `
       <button type="button" class="team-nav-item ${state.target.type === "room" && state.target.id === item.id ? "active" : ""}" data-select-type="room" data-select-id="${item.id}">
         <span class="team-nav-icon">${item.kind === "shared" ? "#" : "◈"}</span><span class="team-nav-text"><b>${esc(item.name)}</b><small>${esc(item.kind === "shared" ? "Общий чат" : "Группа")}</small></span>
         <span class="team-unread" data-unread-key="room:${item.id}" hidden></span>
@@ -490,8 +555,10 @@ export function mountTeamTab(root, ctx) {
       </button>`).join("");
     const canManageCurrent = activeGeneral || (state.target.type === "room" && Boolean(room));
     const isSharedNotMember = room?.kind === "shared" && !room.isMember;
-    const composerDisabled = Boolean(state.sending || (room && !room.isMember && room.kind !== "shared"));
+    const composerDisabled = Boolean(room && !room.isMember && room.kind !== "shared");
+    const sendDisabled = composerDisabled || state.sending;
     const notificationUi = desktopNotificationUi(ctx);
+    const inChatBots = activeChatBots();
 
     root.innerHTML = `
       <section class="team-app">
@@ -509,15 +576,15 @@ export function mountTeamTab(root, ctx) {
           <aside class="team-sidebar">
             <div class="team-search"><span>⌕</span><input id="team-filter" class="input input-sm" placeholder="Поиск людей и чатов…" value="${esc(state.filter)}" /><button id="team-filter-clear" type="button" title="Очистить">×</button></div>
             <div class="team-nav-section">
-              <div class="team-section-title"><span>ЧАТЫ</span><span>${state.rooms.length + 1}</span></div>
+              <div class="team-section-title"><span>ЧАТЫ</span><span>${filteredRooms.length + 1}</span></div>
               <button type="button" class="team-nav-item ${activeGeneral ? "active" : ""}" data-select-type="general" data-select-id="0"><span class="team-nav-icon general-icon">#</span><span class="team-nav-text"><b>Общий чат</b><small>Вся команда</small></span><span class="team-unread" data-unread-key="peer:0" hidden></span></button>
-              ${chats || `<div class="team-nav-empty">Групповых чатов пока нет</div>`}
+              ${chats || `<div class="team-nav-empty">${filter ? "Совпадений нет" : "Групповых чатов пока нет"}</div>`}
             </div>
-            <div class="team-nav-section">
+            <div class="team-nav-section team-nav-section-people">
               <div class="team-section-title"><span>ЛЮДИ</span><span>${members.length}</span></div>
               <div class="team-nav-list" data-team-scroll-key="people">${memberRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div>
             </div>
-            ${state.bots.length ? `<div class="team-nav-section"><div class="team-section-title"><span>ИИ-БОТЫ</span><span>${bots.length}</span></div><div class="team-nav-list" data-team-scroll-key="bots">${botRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div></div>` : ""}
+            ${state.bots.length ? `<div class="team-nav-section team-nav-section-bots"><div class="team-section-title"><span>ИИ-БОТЫ</span><span>${bots.length}</span></div><div class="team-nav-list" data-team-scroll-key="bots">${botRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div></div>` : ""}
             <div class="team-sidebar-foot">${state.me.role === "super_admin" ? "Главный администратор" : "Права чата проверяются CRM"}</div>
           </aside>
           <main class="team-chat-pane">
@@ -533,11 +600,16 @@ export function mountTeamTab(root, ctx) {
             </div>
             <div id="team-search-panel" class="team-search-panel" ${state.query ? "" : "hidden"}><input id="team-search-input" class="input input-sm" value="${esc(state.query)}" placeholder="Поиск сообщений в этом чате…" /><div id="team-search-results" class="team-search-results">${state.results.map((m) => `<button type="button" data-search-message="${m.id}"><b>${esc(m.senderName || "Участник")}</b><span>${esc(m.content || m.attachment?.name || "Вложение")}</span></button>`).join("")}</div></div>
             <div id="team-messages" class="team-messages">${state.loading && !state.messages.length ? `<div class="team-empty-messages"><span class="spinner"></span> Загружаем сообщения…</div>` : ""}</div>
+            <div id="team-bot-typing" class="team-bot-typing" aria-live="polite" hidden></div>
             <form id="team-compose" class="team-compose">
               <input type="file" id="team-file-input" hidden />
               <button type="button" id="team-attach" class="btn team-attach-btn" title="Прикрепить файл">＋</button>
-              <div class="team-compose-main"><textarea id="team-message-input" class="textarea" rows="2" placeholder="Написать в ${esc(title())}…" ${composerDisabled ? "disabled" : ""}></textarea><div class="team-compose-meta"><span>Enter — отправить · Shift+Enter — новая строка · файл до ${state.me.role === "super_admin" ? "25" : "5"} МБ</span><span id="team-file-name"></span></div></div>
-              <button type="submit" id="team-send" class="btn btn-primary team-send-btn" ${composerDisabled ? "disabled" : ""}>Отправить ↗</button>
+              <div class="team-compose-main">
+                ${inChatBots.length ? `<div class="team-active-bots"><span class="team-active-bots-label">✦ Боты:</span>${inChatBots.map((item) => `<button type="button" class="team-active-bot" data-call-bot="${item.userId}" ${composerDisabled || state.sending ? "disabled" : ""} title="${esc(item.replyMode === "always" ? `${item.name} отвечает на каждое сообщение (нажмите, чтобы упомянуть)` : `Упомянуть @${item.name} или отправить ему вопрос`)}">@${esc(item.name)}</button>`).join("")}</div>` : ""}
+                <textarea id="team-message-input" class="textarea" rows="2" placeholder="Написать в ${esc(title())}…" ${composerDisabled ? "disabled" : ""}></textarea>
+                <div class="team-compose-meta"><span>Enter — отправить · Shift+Enter — новая строка · файл до ${state.me.role === "super_admin" ? "25" : "5"} МБ</span><span id="team-file-name"></span></div>
+              </div>
+              <button type="submit" id="team-send" class="btn btn-primary team-send-btn" ${sendDisabled ? "disabled" : ""}>${state.sending ? "Отправляем…" : "Отправить ↗"}</button>
             </form>
             ${isSharedNotMember ? `<div class="team-shared-hint">Вы можете читать и писать в открытом чате, даже не вступая в него.</div>` : ""}
           </main>
@@ -545,6 +617,7 @@ export function mountTeamTab(root, ctx) {
       </section>`;
 
     renderMessages();
+    updateBotTypingIndicator();
     root.querySelectorAll("[data-team-scroll-key]").forEach((element) => {
       const key = element.getAttribute("data-team-scroll-key");
       const scrollTop = key ? state.navScrollTops[key] : undefined;
@@ -560,6 +633,22 @@ export function mountTeamTab(root, ctx) {
       messageHost.scrollTop = state.messageStickToBottom ? messageHost.scrollHeight : state.messageScrollTop;
     }
     bind();
+    if (focusSnapshot) {
+      const nextFocusedElement = root.querySelector(`#${focusSnapshot.id}`);
+      if (nextFocusedElement && root.contains(nextFocusedElement)) {
+        try { nextFocusedElement.focus({ preventScroll: true }); } catch { nextFocusedElement.focus(); }
+        if (focusSnapshot.selectionStart !== null && focusSnapshot.selectionEnd !== null) {
+          try {
+            nextFocusedElement.setSelectionRange(
+              focusSnapshot.selectionStart,
+              focusSnapshot.selectionEnd,
+              focusSnapshot.selectionDirection,
+            );
+          } catch { /* control no longer supports text selection */ }
+        }
+        nextFocusedElement.scrollTop = focusSnapshot.scrollTop;
+      }
+    }
   }
 
   async function openAroundMessage(id) {
@@ -615,11 +704,14 @@ export function mountTeamTab(root, ctx) {
     });
 
     const filterInput = root.querySelector("#team-filter");
-    filterInput.oninput = () => { state.filter = filterInput.value; render(); const next = root.querySelector("#team-filter"); next?.focus(); next?.setSelectionRange(next.value.length, next.value.length); };
+    filterInput.oninput = () => { state.filter = filterInput.value; render(); };
     root.querySelector("#team-filter-clear").onclick = () => { state.filter = ""; render(); root.querySelector("#team-filter")?.focus(); };
     root.querySelector("#team-create-room").onclick = openCreateRoom;
     root.querySelector("#team-create-user")?.addEventListener("click", openCreateUser);
     root.querySelector("#team-create-bot")?.addEventListener("click", () => openBotEditor(null));
+    root.querySelectorAll("[data-call-bot]").forEach((button) => {
+      button.onclick = () => askBotNow(Number(button.getAttribute("data-call-bot")) || 0);
+    });
     root.querySelector("#team-manage")?.addEventListener("click", openManage);
     root.querySelector("#team-edit-bot")?.addEventListener("click", () => openBotEditor(currentBot()));
     root.querySelector("#team-delete-room")?.addEventListener("click", deleteCurrentRoom);
@@ -678,7 +770,7 @@ export function mountTeamTab(root, ctx) {
       name.textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "";
     };
     const messageInput = root.querySelector("#team-message-input");
-    messageInput.oninput = () => { state.draft = messageInput.value; };
+    messageInput.oninput = () => { state.draft = messageInput.value; state.draftRevision += 1; };
     const messagesHost = root.querySelector("#team-messages");
     messagesHost.onscroll = () => {
       state.messageScrollTop = messagesHost.scrollTop;
@@ -690,7 +782,8 @@ export function mountTeamTab(root, ctx) {
       if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
     };
     root.querySelector("#team-notification-permission").onclick = async () => {
-      if (desktopNotificationUi(ctx).permission === "unavailable") {
+      const currentPermission = desktopNotificationUi(ctx).permission;
+      if (currentPermission === "unavailable") {
         showToast("Эта оболочка не поддерживает системные уведомления. Новые сообщения отмечаются счётчиками непрочитанного, а во время работы в окне показываются всплывающие уведомления.", "info");
         return;
       }
@@ -699,7 +792,33 @@ export function mountTeamTab(root, ctx) {
         return;
       }
       if (Notification.permission === "denied") {
-        showToast("Системные уведомления заблокированы. Разрешите их для приложения в настройках браузера/операционной системы; счётчики непрочитанного и всплывающие уведомления в открытом окне продолжают работать.", "info");
+        const checkAgain = await confirmDialog({
+          title: "Системные уведомления заблокированы",
+          message: "Браузер или операционная система ранее запретили уведомления. CRM не может снять этот запрет сама: откройте настройки разрешений сайта или приложения, включите уведомления и вернитесь сюда. Разрешить их можно только с вашего согласия.",
+          confirmLabel: "Проверить разрешение",
+          cancelLabel: "Не сейчас",
+          danger: false,
+        });
+        if (!checkAgain) return;
+        if (Notification.permission === "granted") {
+          render();
+          showToast("Системные уведомления включены", "ok");
+        } else if (Notification.permission === "default") {
+          try {
+            const permission = await Notification.requestPermission();
+            render();
+            showToast(permission === "granted"
+              ? "Системные уведомления включены"
+              : "Разрешение не выдано. Его можно изменить в настройках браузера/операционной системы; счётчики непрочитанного продолжают работать.", permission === "granted" ? "ok" : "info");
+          } catch (err) {
+            ctx.markDesktopNotificationsUnsupported?.();
+            updateNotificationButton();
+            const detail = String(err?.message || "").trim();
+            showToast(`Не удалось запросить системные уведомления${detail ? `: ${detail}.` : "."} Используйте счётчики непрочитанного и всплывающие сообщения в открытом окне.`, "info");
+          }
+        } else {
+          showToast("Разрешение всё ещё заблокировано. Включите уведомления для приложения в настройках браузера/операционной системы; счётчики непрочитанного и всплывающие уведомления работают без них.", "info");
+        }
         return;
       }
       try {
@@ -721,11 +840,70 @@ export function mountTeamTab(root, ctx) {
     };
   }
 
-  async function sendMessage() {
+  function askBotNow(botUserId) {
+    const bot = state.bots.find((item) => item.userId === botUserId && item.isActive);
+    if (!bot || state.sending) return;
+    const input = root.querySelector("#team-message-input");
+    const text = input?.value.trim() || "";
+    const file = root.querySelector("#team-file-input")?.files?.[0] || state.pendingFile || null;
+    if (!text && !file) {
+      const mention = `@${bot.name} `;
+      if (input) {
+        input.value = mention;
+        state.draft = mention;
+        state.draftRevision += 1;
+        input.focus();
+        try { input.setSelectionRange(mention.length, mention.length); } catch {}
+      }
+      return;
+    }
+    const hasMention = text.toLowerCase().includes(`@${bot.name.toLowerCase()}`);
+    const content = text ? (hasMention ? text : `@${bot.name} ${text}`) : `@${bot.name}`;
+    void sendMessage({ triggerBotId: bot.userId, contentOverride: content });
+  }
+
+  async function triggerBotReplies(botUserIds, target) {
+    const uniqueBotIds = [...new Set((Array.isArray(botUserIds) ? botUserIds : []).map((id) => Number(id) || 0).filter((id) => id > 0))];
+    const conversationKey = targetKey(target);
+    for (const botUserId of uniqueBotIds) {
+      const requestKey = `${conversationKey}:${botUserId}`;
+      const pending = state.replyingBots.get(requestKey);
+      state.replyingBots.set(requestKey, {
+        botUserId,
+        conversationKey,
+        count: (pending?.count || 0) + 1,
+      });
+      updateBotTypingIndicator();
+      try {
+        await apiJson("/api/chat/bot-reply", {
+          method: "POST",
+          body: JSON.stringify({
+            botUserId,
+            peer: target.type === "peer" ? target.id : 0,
+            room: target.type === "room" ? target.id : 0,
+          }),
+        });
+      } catch (err) {
+        showToast(err.message || "Модель-бот не смогла ответить", "error");
+      } finally {
+        const pending = state.replyingBots.get(requestKey);
+        if (!pending || pending.count <= 1) state.replyingBots.delete(requestKey);
+        else state.replyingBots.set(requestKey, { ...pending, count: pending.count - 1 });
+        updateBotTypingIndicator();
+      }
+      if (targetKey() === conversationKey && !state.context && !state.destroyed) {
+        await loadMessages({ full: true, preserveScroll: true });
+      }
+    }
+  }
+
+  async function sendMessage({ triggerBotId = 0, contentOverride } = {}) {
     if (state.sending) return;
     const input = root.querySelector("#team-message-input");
     const fileInput = root.querySelector("#team-file-input");
-    const text = input?.value.trim() || "";
+    const draftAtSend = input?.value || "";
+    const draftRevisionAtSend = state.draftRevision;
+    const text = typeof contentOverride === "string" ? contentOverride.trim() : draftAtSend.trim();
     const file = fileInput?.files?.[0] || state.pendingFile || null;
     if (!text && !file) return;
     const maxBytes = state.me.role === "super_admin" ? 25 * 1024 * 1024 : 5 * 1024 * 1024;
@@ -738,30 +916,48 @@ export function mountTeamTab(root, ctx) {
     const form = new FormData();
     form.append(target.type === "room" ? "room" : "peer", String(target.type === "room" ? target.id : target.type === "peer" ? target.id : 0));
     form.append("content", text);
+    if (triggerBotId > 0) form.append("triggerBotId", String(triggerBotId));
     if (file) form.append("file", file, file.name);
     state.sending = true;
     const sendButton = root.querySelector("#team-send");
     if (sendButton) { sendButton.disabled = true; sendButton.textContent = "Отправляем…"; }
+    let triggeredBotIds = [];
     try {
       const response = await apiFetch("/api/chat", { method: "POST", body: form });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      const responseBotIds = Array.isArray(data.triggeredBotIds)
+        ? [...new Set(data.triggeredBotIds.map((id) => Number(id) || 0).filter((id) => id > 0))]
+        : [];
+      triggeredBotIds = responseBotIds.length ? responseBotIds : (triggerBotId > 0 ? [triggerBotId] : []);
       if (targetKey() === conversationKey) {
-        input.value = "";
-        state.draft = "";
-        state.pendingFile = null;
-        fileInput.value = "";
-        root.querySelector("#team-file-name").textContent = "";
+        const currentInput = root.querySelector("#team-message-input");
+        if (currentInput && currentInput.value === draftAtSend && state.draftRevision === draftRevisionAtSend) {
+          currentInput.value = "";
+          state.draft = "";
+          state.draftRevision += 1;
+          currentInput.focus();
+        }
+        const currentFileInput = root.querySelector("#team-file-input");
+        const currentFile = currentFileInput?.files?.[0] || state.pendingFile || null;
+        if (file && currentFile === file) {
+          state.pendingFile = null;
+          if (currentFileInput) currentFileInput.value = "";
+          const fileName = root.querySelector("#team-file-name");
+          if (fileName) fileName.textContent = "";
+        }
         await loadMessages({ full: true });
-        input?.focus();
       }
       await refreshMetadata();
+      if (triggeredBotIds.length) void triggerBotReplies(triggeredBotIds, target);
     } catch (err) {
       showToast(err.message || "Не удалось отправить сообщение", "error");
     } finally {
       state.sending = false;
       const button = root.querySelector("#team-send");
-      if (button) { button.disabled = false; button.textContent = "Отправить ↗"; }
+      const room = currentRoom();
+      const disabledForAccess = Boolean(room && !room.isMember && room.kind !== "shared");
+      if (button) { button.disabled = disabledForAccess; button.textContent = "Отправить ↗"; }
     }
   }
 
