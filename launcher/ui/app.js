@@ -1185,30 +1185,45 @@ function openTeamConversationFromNotification(chat) {
   });
 }
 
+function showBrowserMessageNotification(chat, title, body) {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+  try {
+    const notification = new Notification(title, { body, tag: `crm-chat-${chat.messageId}` });
+    notification.onclick = () => {
+      try { notification.close(); } catch {}
+      openTeamConversationFromNotification(chat);
+    };
+    setTimeout(() => { try { notification.close(); } catch {} }, 9000);
+    return true;
+  } catch {
+    // Some embedded WebViews expose Notification but block the native OS prompt.
+    appState.messageNotificationsUnsupported = true;
+    appState.tabsApi.team?.updateNotificationButton?.();
+    return false;
+  }
+}
+
 function showDesktopMessageNotification(chat) {
   const title = chat.roomName ? `${chat.senderName || "Новое сообщение"} · ${chat.roomName}` : (chat.senderName || "Новое сообщение");
   const body = String(chat.preview || "Новое сообщение").slice(0, 180);
   const hidden = document.hidden || !document.hasFocus();
   const inTeamTab = appState.activeTab === "team";
-  if (hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
-    try {
-      const notification = new Notification(title, { body, tag: `crm-chat-${chat.messageId}` });
-      notification.onclick = () => {
-        try { notification.close(); } catch {}
-        openTeamConversationFromNotification(chat);
-      };
-      setTimeout(() => { try { notification.close(); } catch {} }, 9000);
-      return;
-    } catch {
-      // Some embedded WebViews expose Notification but block the native OS prompt.
-      appState.messageNotificationsUnsupported = true;
-      appState.tabsApi.team?.updateNotificationButton?.();
-      if (!hidden) {
-        showToast("Эта оконная оболочка блокирует системные уведомления. Счётчики непрочитанного и всплывающие сообщения в открытом окне продолжают работать.", "info");
-      }
-      return;
+  const nativeNotificationsAvailable = Boolean(appState.boot?.nativeNotificationsAvailable);
+  const nativeNotificationsEnabled = Boolean(appState.boot?.harnessState?.desktopNotificationsEnabled);
+  if (hidden && nativeNotificationsAvailable) {
+    if (nativeNotificationsEnabled) {
+      void apiJson("/api/app/notification", {
+        method: "POST",
+        body: JSON.stringify({ title, message: body }),
+      }).catch(() => {
+        // Keep browser notifications as a fallback if the Python bridge fails.
+        showBrowserMessageNotification(chat, title, body);
+      });
     }
+    // Respect the in-app opt-out instead of falling through to browser notifications.
+    return;
   }
+  if (hidden && showBrowserMessageNotification(chat, title, body)) return;
   if (!hidden && !inTeamTab) {
     showToast(`${title}: ${body}`, "info");
   }

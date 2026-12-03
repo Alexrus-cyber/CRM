@@ -1258,6 +1258,95 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 else:
                     os.environ["CRM_LAUNCHER_CONFIG"] = prev_cfg
 
+    def test_native_system_notifications_require_explicit_opt_in(self) -> None:
+        calls: List[Tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            previous_config = os.environ.get("CRM_LAUNCHER_CONFIG")
+            os.environ["CRM_LAUNCHER_CONFIG"] = str(Path(tmp) / "settings.json")
+            srv = harness_server.HarnessServer(port=0)
+            try:
+                with patch("launcher.notification_service.is_supported", return_value=True), patch(
+                    "launcher.notification_service.notify",
+                    side_effect=lambda title, message: calls.append((title, message)),
+                ):
+                    srv.start()
+                    state_req = urllib.request.Request(
+                        f"{srv.base_url()}/api/app/state",
+                        headers={"X-Harness-Token": srv.token},
+                    )
+                    with urllib.request.urlopen(state_req, timeout=5) as response:
+                        state = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(state["nativeNotificationsAvailable"])
+                    self.assertFalse(state["harnessState"].get("desktopNotificationsEnabled", False))
+
+                    def post(path: str, payload: Dict[str, Any]) -> urllib.request.Request:
+                        return urllib.request.Request(
+                            f"{srv.base_url()}{path}",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={
+                                "X-Harness-Token": srv.token,
+                                "Content-Type": "application/json",
+                            },
+                            method="POST",
+                        )
+
+                    with self.assertRaises(urllib.error.HTTPError) as blocked:
+                        urllib.request.urlopen(
+                            post("/api/app/notification", {"title": "CRM", "message": "New message"}),
+                            timeout=5,
+                        )
+                    self.assertEqual(blocked.exception.code, 403)
+                    blocked.exception.close()
+                    self.assertEqual(calls, [])
+
+                    with urllib.request.urlopen(
+                        post("/api/app/prefs", {"harnessState": {"desktopNotificationsEnabled": True}}),
+                        timeout=5,
+                    ) as response:
+                        saved = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(saved["harnessState"]["desktopNotificationsEnabled"])
+
+                    with urllib.request.urlopen(
+                        post("/api/app/notification", {"title": "CRM", "message": "New message"}),
+                        timeout=5,
+                    ) as response:
+                        self.assertTrue(json.loads(response.read().decode("utf-8"))["ok"])
+                    self.assertEqual(calls, [("CRM", "New message")])
+            finally:
+                srv.shutdown()
+                if previous_config is None:
+                    os.environ.pop("CRM_LAUNCHER_CONFIG", None)
+                else:
+                    os.environ["CRM_LAUNCHER_CONFIG"] = previous_config
+
+    def test_team_ui_icons_are_centered(self) -> None:
+        css_path = Path(__file__).resolve().parents[2] / "launcher" / "ui" / "styles.css"
+        css = css_path.read_text(encoding="utf-8")
+
+        def declarations_for(selector: str) -> str:
+            marker = f"{selector} {{"
+            start = css.find(marker)
+            self.assertGreaterEqual(start, 0, f"missing CSS rule: {selector}")
+            end = css.find("}", start)
+            self.assertGreater(end, start, f"unterminated CSS rule: {selector}")
+            return css[start + len(marker):end]
+
+        centered_icons = (
+            ".btn",
+            ".team-search > span",
+            ".team-search > button",
+            ".team-nav-icon",
+            ".team-avatar",
+            ".team-chat-symbol",
+            ".team-attach-btn, .team-send-btn",
+        )
+        for selector in centered_icons:
+            with self.subTest(selector=selector):
+                declarations = declarations_for(selector)
+                self.assertIn("align-items: center", declarations)
+                self.assertIn("justify-content: center", declarations)
+        self.assertIn("align-items: center", declarations_for(".team-compose"))
+
     def test_local_github_fallback_and_clipboard_external(self) -> None:
         from unittest.mock import patch
 

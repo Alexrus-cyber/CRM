@@ -144,12 +144,16 @@ _base_hiddenimports = [
     "launcher.file_extract",
     "launcher.gui",
     "launcher.harness_server",
+    "launcher.notification_service",
     "launcher.runner",
     "launcher.settings",
     "launcher.deps",
     "launcher.bundle",
     "webview",
     *_webview_hidden,
+    "plyer",
+    "plyer.facades",
+    "plyer.facades.notification",
     "tkinter",
     "tkinter.ttk",
     "tkinter.filedialog",
@@ -245,7 +249,14 @@ _base_hiddenimports = [
     "zlib",
 ]
 if sys.platform.startswith("win"):
-    _base_hiddenimports.extend(["winreg", "ctypes.wintypes", "msvcrt"])
+    _base_hiddenimports.extend([
+        "winreg",
+        "ctypes.wintypes",
+        "msvcrt",
+        "plyer.platforms.win.notification",
+        "plyer.platforms.win.libs.balloontip",
+        "plyer.platforms.win.libs.win_api_defs",
+    ])
 
 hiddenimports = list(dict.fromkeys([*_base_hiddenimports, *_collect_agent_stdlib_imports(agents_src)]))
 

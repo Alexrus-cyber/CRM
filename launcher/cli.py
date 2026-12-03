@@ -399,9 +399,16 @@ def _spec_checks(check) -> None:
           expected_agent_py <= bundled_agent_files and "overseer.py" in bundled_agent_files)
     hidden = set(captured.get("hiddenimports", []))
     check("сборка: tkinter и зависимости в hiddenimports",
-          {"tkinter", "pyautogui", "PIL", "pyperclip", "launcher.crm_client"} <= hidden)
-    check("сборка: модули нового harness и webview в hiddenimports",
-          {"launcher.harness_server", "launcher.file_extract", "launcher.desktop_window", "webview"} <= hidden)
+          {"tkinter", "pyautogui", "PIL", "pyperclip", "plyer", "launcher.crm_client"} <= hidden)
+    check("сборка: модули harness, webview и системных уведомлений в hiddenimports",
+          {
+              "launcher.harness_server",
+              "launcher.file_extract",
+              "launcher.desktop_window",
+              "launcher.notification_service",
+              "webview",
+              "plyer.facades.notification",
+          } <= hidden)
     ui_bundled = {
         Path(src).name for src, dest in captured.get("datas", []) if dest == "ui"
     }

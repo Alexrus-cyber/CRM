@@ -39,7 +39,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from launcher import APP_NAME, APP_VERSION, bundle, commands, crm_client, deps, desktop_window, file_extract
+from launcher import (
+    APP_NAME,
+    APP_VERSION,
+    bundle,
+    commands,
+    crm_client,
+    deps,
+    desktop_window,
+    file_extract,
+    notification_service,
+)
 from launcher import settings as settings_mod
 from launcher.catalog import PROVIDER_PRESETS, REASONING_MODES, agent_by_id, load_catalog
 from launcher.runner import AgentRun
@@ -1102,6 +1112,9 @@ class HarnessServer:
         if path == "/api/app/prefs" and method in ("GET", "POST"):
             self._api_prefs(handler)
             return
+        if path == "/api/app/notification" and method == "POST":
+            self._api_app_notification(handler)
+            return
         if path == "/api/app/pick-folder" and method == "POST":
             self._api_pick_folder(handler)
             return
@@ -1258,8 +1271,28 @@ class HarnessServer:
                 "operatorRunning": self.is_operator_running(),
                 "hasActiveWebview": desktop_window.has_active_pywebview(),
                 "windowBackend": "pywebview" if desktop_window.has_active_pywebview() else desktop_window.detect_window_backend(),
+                "nativeNotificationsAvailable": notification_service.is_supported(),
             },
         )
+
+    def _api_app_notification(self, handler: BaseHTTPRequestHandler) -> None:
+        if not bool(self.settings.harness_state.get("desktopNotificationsEnabled")):
+            handler._send_json(403, {"error": "Системные уведомления не разрешены пользователем"})  # type: ignore[attr-defined]
+            return
+        if not notification_service.is_supported():
+            handler._send_json(503, {"error": "Системные уведомления недоступны в этой сборке"})  # type: ignore[attr-defined]
+            return
+
+        body = self._read_json(handler)
+        title = " ".join(str(body.get("title") or APP_NAME).replace("\x00", " ").split())[:63]
+        message = " ".join(str(body.get("message") or "Новое сообщение").replace("\x00", " ").split())[:255]
+        try:
+            notification_service.notify(title, message)
+        except Exception as exc:
+            self._log_server_error(f"Не удалось показать системное уведомление: {exc}")
+            handler._send_json(502, {"error": "Windows не смогла показать системное уведомление"})  # type: ignore[attr-defined]
+            return
+        handler._send_json(200, {"ok": True})  # type: ignore[attr-defined]
 
     def _api_crm_check(self, handler: BaseHTTPRequestHandler) -> None:
         body = self._read_json(handler)

@@ -5,6 +5,7 @@ import {
   esc,
   formatBytes,
   promptDialog,
+  saveHarnessStatePatch,
   showToast,
   subscribeAppEvents,
   withHtQuery,
@@ -58,6 +59,21 @@ function modal(markup, bind) {
 }
 
 function desktopNotificationUi(ctx) {
+  const runtimeState = ctx.getState?.() || {};
+  const nativeAvailable = Boolean(runtimeState.nativeNotificationsAvailable);
+  const nativeEnabled = Boolean(runtimeState.harnessState?.desktopNotificationsEnabled);
+  if (nativeAvailable) {
+    return {
+      permission: nativeEnabled ? "granted" : "default",
+      label: nativeEnabled ? "✓ Системные уведомления включены" : "♧ Включить системные уведомления",
+      title: nativeEnabled
+        ? "Нажмите, чтобы отключить системные уведомления Windows"
+        : "Нажмите, чтобы разрешить CRM показывать системные уведомления Windows",
+      native: true,
+      enabled: nativeEnabled,
+    };
+  }
+
   const runtimeUnsupported = Boolean(ctx.isDesktopNotificationsUnsupported?.());
   const supported = !runtimeUnsupported && typeof Notification !== "undefined" && typeof Notification.requestPermission === "function";
   const permission = supported ? Notification.permission : "unavailable";
@@ -73,7 +89,7 @@ function desktopNotificationUi(ctx) {
     : permission === "denied"
       ? "Уведомления заблокированы. Нажмите, чтобы увидеть, как разрешить их вручную."
       : "Нажмите, чтобы запросить разрешение на системные уведомления о сообщениях";
-  return { permission, label, title };
+  return { permission, label, title, native: false, enabled: permission === "granted" };
 }
 
 export function mountTeamTab(root, ctx) {
@@ -782,7 +798,33 @@ export function mountTeamTab(root, ctx) {
       if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
     };
     root.querySelector("#team-notification-permission").onclick = async () => {
-      const currentPermission = desktopNotificationUi(ctx).permission;
+      const notificationUi = desktopNotificationUi(ctx);
+      if (notificationUi.native) {
+        const nextEnabled = !notificationUi.enabled;
+        const consent = await confirmDialog({
+          title: nextEnabled ? "Включить системные уведомления?" : "Отключить системные уведомления?",
+          message: nextEnabled
+            ? "Разрешить приложению CRM показывать системные уведомления о новых сообщениях, когда окно не в фокусе? Настройка сохранится на этом компьютере. Если Windows блокирует уведомления для приложения, разрешите их отдельно в системных настройках."
+            : "Приложение перестанет отправлять системные уведомления о сообщениях. Счётчики непрочитанного и всплывающие сообщения в открытом окне продолжат работать.",
+          confirmLabel: nextEnabled ? "Включить" : "Отключить",
+          cancelLabel: "Не сейчас",
+          danger: false,
+        });
+        if (!consent) return;
+        const runtimeState = ctx.getState?.();
+        const previousHarnessState = { ...(runtimeState?.harnessState || {}) };
+        try {
+          await saveHarnessStatePatch({ desktopNotificationsEnabled: nextEnabled });
+          render();
+          showToast(nextEnabled ? "Системные уведомления включены" : "Системные уведомления отключены", "ok");
+        } catch (err) {
+          if (runtimeState) runtimeState.harnessState = previousHarnessState;
+          showToast(err.message || "Не удалось сохранить настройку уведомлений", "error");
+        }
+        return;
+      }
+
+      const currentPermission = notificationUi.permission;
       if (currentPermission === "unavailable") {
         showToast("Эта оболочка не поддерживает системные уведомления. Новые сообщения отмечаются счётчиками непрочитанного, а во время работы в окне показываются всплывающие уведомления.", "info");
         return;
