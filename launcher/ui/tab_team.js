@@ -57,6 +57,25 @@ function modal(markup, bind) {
   return { element: wrapper, close };
 }
 
+function desktopNotificationUi(ctx) {
+  const runtimeUnsupported = Boolean(ctx.isDesktopNotificationsUnsupported?.());
+  const supported = !runtimeUnsupported && typeof Notification !== "undefined" && typeof Notification.requestPermission === "function";
+  const permission = supported ? Notification.permission : "unavailable";
+  const label = permission === "granted"
+    ? "✓ Уведомления включены"
+    : permission === "denied"
+      ? "Уведомления заблокированы"
+      : permission === "unavailable"
+        ? "Только уведомления в приложении"
+        : "♧ Включить уведомления";
+  const title = permission === "unavailable"
+    ? "Эта оконная оболочка не поддерживает системные уведомления. Непрочитанные сообщения отмечаются счётчиками, а при открытом окне показываются всплывающие уведомления."
+    : permission === "denied"
+      ? "Разрешение заблокировано браузером или системой; нажмите для подсказки по альтернативам."
+      : "Разрешить системные уведомления о сообщениях";
+  return { permission, label, title };
+}
+
 export function mountTeamTab(root, ctx) {
   const boot = ctx.getState();
   const bootUser = boot.profile?.user || {};
@@ -96,6 +115,7 @@ export function mountTeamTab(root, ctx) {
     pendingFile: null,
     messageScrollTop: 0,
     messageStickToBottom: true,
+    navScrollTops: { people: 0, bots: 0 },
     eventCleanup: null,
     destroyed: false,
   };
@@ -296,9 +316,6 @@ export function mountTeamTab(root, ctx) {
     state.loadingKey = key;
     state.loading = true;
     state.loadingOlder = Boolean(before);
-    const container = root.querySelector("#team-messages");
-    const oldHeight = container?.scrollHeight || 0;
-    const oldTop = container?.scrollTop || 0;
     try {
       const after = full ? 0 : state.lastId;
       const params = before ? { before, limit: 30 } : { after, limit: 30 };
@@ -320,11 +337,17 @@ export function mountTeamTab(root, ctx) {
         state.messages = [...state.messages, ...data.messages.filter((message) => !known.has(message.id))];
       }
       state.lastId = state.messages.reduce((max, message) => Math.max(max, Number(message.id) || 0), 0);
+      // Capture scroll immediately before the DOM update, not before the network request:
+      // users may scroll while a poll/SSE refresh is in flight.
+      const previousContainer = root.querySelector("#team-messages");
+      const oldHeight = previousContainer?.scrollHeight || 0;
+      const oldTop = previousContainer?.scrollTop || 0;
+      const oldClientHeight = previousContainer?.clientHeight || 0;
       renderMessages();
       const nextContainer = root.querySelector("#team-messages");
       if (nextContainer) {
         if (before) nextContainer.scrollTop = nextContainer.scrollHeight - oldHeight + oldTop;
-        else if (!preserveScroll || oldHeight - oldTop - (container?.clientHeight || 0) < 80) nextContainer.scrollTop = nextContainer.scrollHeight;
+        else if (!preserveScroll || oldHeight - oldTop - oldClientHeight < 80) nextContainer.scrollTop = nextContainer.scrollHeight;
         else nextContainer.scrollTop = oldTop;
       }
       if (state.lastId) void markRead(state.lastId);
@@ -415,9 +438,21 @@ export function mountTeamTab(root, ctx) {
     });
   }
 
+  function updateNotificationButton() {
+    const button = root.querySelector("#team-notification-permission");
+    if (!button) return;
+    const ui = desktopNotificationUi(ctx);
+    button.textContent = ui.label;
+    button.title = ui.title;
+  }
+
   function render() {
     const oldMessages = root.querySelector("#team-messages");
     const oldInput = root.querySelector("#team-message-input");
+    root.querySelectorAll("[data-team-scroll-key]").forEach((element) => {
+      const key = element.getAttribute("data-team-scroll-key");
+      if (key) state.navScrollTops[key] = element.scrollTop;
+    });
     if (oldInput) state.draft = oldInput.value;
     if (oldMessages) {
       state.messageScrollTop = oldMessages.scrollTop;
@@ -456,13 +491,14 @@ export function mountTeamTab(root, ctx) {
     const canManageCurrent = activeGeneral || (state.target.type === "room" && Boolean(room));
     const isSharedNotMember = room?.kind === "shared" && !room.isMember;
     const composerDisabled = Boolean(state.sending || (room && !room.isMember && room.kind !== "shared"));
+    const notificationUi = desktopNotificationUi(ctx);
 
     root.innerHTML = `
       <section class="team-app">
         <header class="team-topbar">
           <div><div class="team-eyebrow">КОМАНДА CRM</div><h2>Команда и чат</h2><p>Личные сообщения, открытый общий чат, группы и ИИ-боты</p></div>
           <div class="team-top-actions">
-            <button type="button" id="team-notification-permission" class="btn btn-sm" title="Разрешить системные уведомления о сообщениях">${typeof Notification === "undefined" ? "Уведомления недоступны" : Notification.permission === "granted" ? "✓ Уведомления включены" : "♧ Включить уведомления"}</button>
+            <button type="button" id="team-notification-permission" class="btn btn-sm" title="${esc(notificationUi.title)}">${esc(notificationUi.label)}</button>
             <button type="button" id="team-create-room" class="btn btn-sm btn-primary">＋ Новый чат</button>
             ${state.canCreate ? `<button type="button" id="team-create-user" class="btn btn-sm">＋ Участник</button>` : ""}
             ${state.canConfigureBots ? `<button type="button" id="team-create-bot" class="btn btn-sm">＋ ИИ-бот</button>` : ""}
@@ -479,9 +515,9 @@ export function mountTeamTab(root, ctx) {
             </div>
             <div class="team-nav-section">
               <div class="team-section-title"><span>ЛЮДИ</span><span>${members.length}</span></div>
-              <div class="team-nav-list">${memberRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div>
+              <div class="team-nav-list" data-team-scroll-key="people">${memberRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div>
             </div>
-            ${state.bots.length ? `<div class="team-nav-section"><div class="team-section-title"><span>ИИ-БОТЫ</span><span>${bots.length}</span></div><div class="team-nav-list">${botRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div></div>` : ""}
+            ${state.bots.length ? `<div class="team-nav-section"><div class="team-section-title"><span>ИИ-БОТЫ</span><span>${bots.length}</span></div><div class="team-nav-list" data-team-scroll-key="bots">${botRows || `<div class="team-nav-empty">Совпадений нет</div>`}</div></div>` : ""}
             <div class="team-sidebar-foot">${state.me.role === "super_admin" ? "Главный администратор" : "Права чата проверяются CRM"}</div>
           </aside>
           <main class="team-chat-pane">
@@ -509,6 +545,11 @@ export function mountTeamTab(root, ctx) {
       </section>`;
 
     renderMessages();
+    root.querySelectorAll("[data-team-scroll-key]").forEach((element) => {
+      const key = element.getAttribute("data-team-scroll-key");
+      const scrollTop = key ? state.navScrollTops[key] : undefined;
+      if (Number.isFinite(scrollTop)) element.scrollTop = scrollTop;
+    });
     updateUnreadBadges();
     const messageInput = root.querySelector("#team-message-input");
     if (messageInput) messageInput.value = state.draft;
@@ -649,17 +690,34 @@ export function mountTeamTab(root, ctx) {
       if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
     };
     root.querySelector("#team-notification-permission").onclick = async () => {
-      if (typeof Notification === "undefined") {
-        showToast("Системные уведомления не поддерживаются этой оконной оболочкой", "info");
+      if (desktopNotificationUi(ctx).permission === "unavailable") {
+        showToast("Эта оболочка не поддерживает системные уведомления. Новые сообщения отмечаются счётчиками непрочитанного, а во время работы в окне показываются всплывающие уведомления.", "info");
         return;
       }
       if (Notification.permission === "granted") {
         showToast("Системные уведомления уже включены", "ok");
         return;
       }
-      const permission = await Notification.requestPermission();
-      render();
-      showToast(permission === "granted" ? "Системные уведомления включены" : "Разрешение на уведомления не предоставлено", permission === "granted" ? "ok" : "info");
+      if (Notification.permission === "denied") {
+        showToast("Системные уведомления заблокированы. Разрешите их для приложения в настройках браузера/операционной системы; счётчики непрочитанного и всплывающие уведомления в открытом окне продолжают работать.", "info");
+        return;
+      }
+      try {
+        const permission = await Notification.requestPermission();
+        render();
+        if (permission === "granted") {
+          showToast("Системные уведомления включены", "ok");
+        } else if (permission === "denied") {
+          showToast("Разрешение заблокировано. Включите уведомления для приложения в настройках браузера/операционной системы; сообщения также отмечаются счётчиками непрочитанного.", "info");
+        } else {
+          showToast("Разрешение не выдано. Счётчики непрочитанного и всплывающие уведомления в открытом окне доступны без него.", "info");
+        }
+      } catch (err) {
+        ctx.markDesktopNotificationsUnsupported?.();
+        updateNotificationButton();
+        const detail = String(err?.message || "").trim();
+        showToast(`Оболочка не смогла запросить системные уведомления${detail ? `: ${detail}.` : "."} Используйте счётчики непрочитанного и всплывающие сообщения в открытом окне.`, "info");
+      }
     };
   }
 
@@ -957,6 +1015,7 @@ export function mountTeamTab(root, ctx) {
 
   return {
     refresh,
+    updateNotificationButton,
     openConversation(target) {
       if (!target) return;
       const peerId = Number(target.peerId) || 0;

@@ -3708,7 +3708,9 @@ class HarnessServer:
             return
 
         req_settings = body.get("settings") if isinstance(body.get("settings"), Mapping) else {}
-        base_url = _normalize_ai_base(str(req_settings.get("baseUrl") or ""))
+        # Настройки могут быть сохранены локально в harness, даже если клиент прислал
+        # пустые поля (например, после сброса формы или из старой версии UI).
+        base_url, api_key, model = self._effective_ai_settings(req_settings)
         if not self._should_use_local_model(base_url):
             # Облачная модель или локальная CRM — стримим прямо через сайт CRM
             crm_url, crm_token = self._crm_auth()
@@ -3804,8 +3806,6 @@ class HarnessServer:
         rag_hits = int(prep.get("ragHits") or 0)
         rag_full = prep.get("ragFull")
 
-        model = str(req_settings.get("model") or "").strip()
-        api_key = str(req_settings.get("apiKey") or "").strip()
         if not model:
             handler._send_json(400, {"error": "Укажите модель"})  # type: ignore[attr-defined]
             return

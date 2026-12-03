@@ -697,6 +697,7 @@ const appState = {
   eventsSource: null,
   messageNotificationCleanup: null,
   messageNotificationTimer: null,
+  messageNotificationsUnsupported: false,
   switchTab: null,
   reconnectTimer: null,
   autoPollTimer: null,
@@ -1199,7 +1200,13 @@ function showDesktopMessageNotification(chat) {
       setTimeout(() => { try { notification.close(); } catch {} }, 9000);
       return;
     } catch {
-      /* некоторые WebView-движки блокируют браузерные системные уведомления */
+      // Some embedded WebViews expose Notification but block the native OS prompt.
+      appState.messageNotificationsUnsupported = true;
+      appState.tabsApi.team?.updateNotificationButton?.();
+      if (!hidden) {
+        showToast("Эта оконная оболочка блокирует системные уведомления. Счётчики непрочитанного и всплывающие сообщения в открытом окне продолжают работать.", "info");
+      }
+      return;
     }
   }
   if (!hidden && !inTeamTab) {
@@ -1331,7 +1338,7 @@ function renderMain(state) {
 
   const root = document.getElementById("app-root");
   root.innerHTML = `
-    <div class="app-shell">
+    <div class="app-shell ${appState.activeTab === "team" ? "team-view-active" : ""}">
       <header class="app-header">
         <div class="header-title-wrap">
           <div class="logo-box">✦</div>
@@ -1381,6 +1388,7 @@ function renderMain(state) {
 
   const switchTab = (tabId) => {
     appState.activeTab = tabId;
+    root.querySelector(".app-shell")?.classList.toggle("team-view-active", tabId === "team");
     document.querySelectorAll("[data-main-tab]").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-main-tab") === tabId);
     });
@@ -1432,6 +1440,8 @@ function renderMain(state) {
 
   const ctx = {
     getState: () => appState.boot,
+    isDesktopNotificationsUnsupported: () => appState.messageNotificationsUnsupported,
+    markDesktopNotificationsUnsupported: () => { appState.messageNotificationsUnsupported = true; },
     refreshProfile: async () => {
       const res = await apiJson("/api/app/crm/refresh", { method: "POST", body: JSON.stringify({}) });
       appState.boot.profile = res.profile;

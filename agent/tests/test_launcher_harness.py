@@ -181,6 +181,8 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 srv.start()
                 srv.settings.crm_url = f"http://127.0.0.1:{crm_port}"
                 srv.settings.crm_session_token = "sess-bearer-123"
+                srv.settings.base_url = f"http://127.0.0.1:{llm_port}/v1"
+                srv.settings.model = "qwen3-vl-8b"
                 # Имитируем удалённый CRM + локальную модель на ПК (чтобы сработала ветка локальной LLM)
                 crm_client.is_local_model_url = lambda url: f":{llm_port}" in url  # type: ignore[assignment]
 
@@ -213,8 +215,26 @@ class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
                 self.assertIn("Думаю...", stream_text)
                 self.assertIn("Ответ локальной модели!", stream_text)
                 self.assertIn('"done": true', stream_text)
+
+                # Пустые/отсутствующие поля формы используют сохранённые настройки launcher,
+                # а не отправляют запрос локальной модели в удалённый CRM.
+                req_saved_chat = urllib.request.Request(
+                    f"{srv.base_url()}/api/ai/chat",
+                    data=json.dumps({
+                        "messages": [{"role": "user", "content": "Чат с сохранённой моделью"}],
+                        "settings": {"baseUrl": "", "model": "", "apiKey": ""},
+                    }).encode("utf-8"),
+                    headers={"X-Harness-Token": srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_saved_chat, timeout=5) as resp:
+                    saved_stream_text = resp.read().decode("utf-8")
+                self.assertIn("Ответ локальной модели!", saved_stream_text)
+                self.assertIn('"done": true', saved_stream_text)
+
                 crm_actions = [c["body"].get("action") for c in recorded_calls if c["target"] == "crm"]
-                self.assertEqual(crm_actions, ["prepare", "record"])
+                self.assertEqual(crm_actions, ["prepare", "record", "prepare", "record"])
+                self.assertEqual(sum(c["target"] == "llm" and c["path"] == "/v1/chat/completions" for c in recorded_calls), 2)
                 self.assertTrue(all(c["auth"] == "Bearer sess-bearer-123" for c in recorded_calls if c["target"] == "crm"))
             finally:
                 crm_client.is_local_model_url = orig_is_local  # type: ignore[assignment]

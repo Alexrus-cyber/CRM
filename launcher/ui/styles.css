@@ -248,6 +248,21 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
   min-width: 0;
   color: var(--text);
 }
+/* Fill the app window with the team workspace; keep the composer visible without page overflow. */
+.app-shell.team-view-active {
+  display: flex;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.app-shell.team-view-active > .app-header,
+.app-shell.team-view-active > .tabs-bar { flex: 0 0 auto; }
+.app-shell.team-view-active > #tabs-panels { display: flex; flex: 1 1 auto; min-height: 0; }
+.app-shell.team-view-active #panel-team:not([hidden]) { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.app-shell.team-view-active #panel-team .team-app { height: 100%; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.app-shell.team-view-active #panel-team .team-workspace { height: auto; min-height: 0; flex: 1 1 auto; }
 .team-topbar {
   display: flex;
   align-items: center;
@@ -323,7 +338,7 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
 .team-search-results button b { color: var(--accent-2); font-size: 10px; }
 .team-search-results button span { overflow: hidden; grid-column: 1 / -1; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .team-search-results button small { color: var(--muted); font-size: 9px; }
-.team-messages { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 10px; overflow-y: auto; overscroll-behavior: contain; padding: 13px 15px; scroll-behavior: smooth; }
+.team-messages { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 10px; overflow-y: auto; overscroll-behavior: contain; padding: 13px 15px; scroll-behavior: auto; }
 .team-message { display: flex; align-items: flex-end; gap: 7px; max-width: min(86%, 850px); }
 .team-message.mine { align-self: flex-end; }
 .team-bubble { min-width: 70px; max-width: 100%; padding: 8px 10px 5px; border: 1px solid var(--border); border-radius: 14px 14px 14px 4px; background: var(--card-2); }
