@@ -1,5 +1,6 @@
 import {
   canAccessChatRoom,
+  deleteChatMessageByAuthor,
   ensureRoomMember,
   getChatBot,
   getChatRoomForUser,
@@ -18,7 +19,7 @@ import {
 } from "@/db/repo";
 import { getCurrentUser } from "@/lib/auth";
 import { findTriggeredBots } from "@/lib/chatBot";
-import { publishChatMessage } from "@/lib/events";
+import { publishChatMessage, publishChatMessageDeleted } from "@/lib/events";
 import { checkApiRateLimit, extractClientIp, rateLimitErrorResponse } from "@/lib/rateLimit";
 
 export const dynamic = "force-dynamic";
@@ -205,4 +206,28 @@ export async function POST(req: Request) {
   });
 
   return Response.json({ ok: true, id, triggeredBotIds });
+}
+
+export async function DELETE(req: Request) {
+  const me = await getCurrentUser();
+  if (!me) return Response.json({ error: "Unauthorized" }, { status: 401 });
+
+  let messageId = 0;
+  try {
+    const body = (await req.json()) as { messageId?: unknown } | null;
+    messageId = Number(body?.messageId);
+  } catch {
+    return Response.json({ error: "Некорректный запрос" }, { status: 400 });
+  }
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+    return Response.json({ error: "Укажите корректное сообщение" }, { status: 400 });
+  }
+
+  // Репозиторий одновременно проверяет автора в DELETE-запросе: чужое сообщение
+  // не удалится и не раскрывает, существует ли оно.
+  const deleted = await deleteChatMessageByAuthor(messageId, me.id);
+  if (!deleted) return Response.json({ error: "Сообщение не найдено" }, { status: 404 });
+
+  publishChatMessageDeleted(me.id);
+  return Response.json({ ok: true, id: messageId });
 }
