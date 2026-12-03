@@ -242,7 +242,7 @@ export function mountChatTab(root, ctx) {
                 📎
                 <input id="chat-file-input" type="file" multiple hidden />
               </label>
-              <textarea id="chat-input" class="textarea" style="flex:1; min-height:46px; max-height:180px;" placeholder="Напишите сообщение модели… (Enter — отправить, Shift+Enter — перенос, Ctrl+V — вставить картинку)"></textarea>
+              <textarea id="chat-input" class="textarea" style="flex:1 1 320px; min-width:220px; min-height:46px; max-height:180px;" placeholder="Напишите сообщение модели… (Enter — отправить, Shift+Enter — перенос, Ctrl+V — вставить картинку)"></textarea>
               <button type="button" id="chat-send-btn" class="btn btn-primary" style="height:42px;">Отправить</button>
               <button type="button" id="chat-stop-btn" class="btn btn-danger" style="height:42px; display:none;">Стоп</button>
             </div>

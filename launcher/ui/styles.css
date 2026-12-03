@@ -130,7 +130,8 @@ input[type="color"] { padding: 1px; border: 1px solid var(--border); border-radi
 .bubble-assistant { width: 100%; max-width: 100%; align-self: flex-start; }
 .bubble-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--muted); font-family: ui-monospace, monospace; font-size: 10px; }
 .chat-stream-error { margin: 6px 0 8px; color: #fca5a5; font-size: 11px; line-height: 1.5; }
-.composer { display: flex; align-items: flex-end; gap: 8px; padding: 10px; border-top: 1px solid var(--border); }
+.composer { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; padding: 10px; border-top: 1px solid var(--border); }
+.composer > .row { width: 100%; min-width: 0; }
 .att-chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .att-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-2); color: var(--muted); font-size: 9px; }
 .att-thumb { width: 42px; height: 42px; border-radius: 7px; object-fit: cover; }
@@ -261,6 +262,8 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
 .team-topbar p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
 .team-eyebrow { color: var(--accent-2); font-size: 9px; font-weight: 800; letter-spacing: .16em; }
 .team-top-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
+.team-data-warning { padding: 8px 10px; border: 1px solid rgba(245,158,11,.32); border-radius: 9px; background: rgba(245,158,11,.08); color: var(--amber); font-size: 10px; line-height: 1.45; }
+.team-data-warning ul { margin: 4px 0 7px; padding-left: 18px; }
 .team-workspace {
   display: grid;
   grid-template-columns: minmax(245px, 300px) minmax(0, 1fr);

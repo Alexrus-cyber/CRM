@@ -155,7 +155,7 @@ export function mountOperatorTab(root, ctx) {
               <div id="pl-messages" class="chat-messages"></div>
               <div class="composer">
                 <div class="row">
-                  <textarea id="pl-input" class="textarea" style="flex:1; min-height:46px;" placeholder="Опишите задачу — модель составит точный пошаговый план для Оператора…"></textarea>
+                  <textarea id="pl-input" class="textarea" style="flex:1 1 360px; min-width:220px; min-height:46px;" placeholder="Опишите задачу — модель составит точный пошаговый план для Оператора…"></textarea>
                   <button type="button" id="pl-send-btn" class="btn btn-primary" style="height:42px;">Составить план</button>
                   <button type="button" id="pl-launch-btn" class="btn btn-emerald" style="height:42px;">▶ В очередь Оператора</button>
                 </div>

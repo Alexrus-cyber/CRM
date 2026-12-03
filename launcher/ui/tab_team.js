@@ -64,6 +64,7 @@ export function mountTeamTab(root, ctx) {
     me: { id: Number(bootUser.id) || 0, role: bootUser.role || "user" },
     users: [],
     canCreate: false,
+    metadataWarnings: [],
     rooms: [],
     bots: [],
     generalBotIds: [],
@@ -156,21 +157,70 @@ export function mountTeamTab(root, ctx) {
   async function refreshMetadata() {
     let targetReset = false;
     try {
-      const [team, rooms, bots, chatState] = await Promise.all([
+      const results = await Promise.allSettled([
         apiJson("/api/launcher/team"),
         apiJson("/api/chat/rooms"),
         apiJson("/api/chat/bots"),
         apiJson("/api/chat/state"),
       ]);
-      state.users = Array.isArray(team.users) ? team.users : [];
-      state.me = team.me || state.me;
-      state.canCreate = Boolean(team.canCreate);
-      state.rooms = Array.isArray(rooms.rooms) ? rooms.rooms : [];
-      state.generalBotIds = Array.isArray(rooms.generalBotIds) ? rooms.generalBotIds : [];
-      state.bots = Array.isArray(bots.bots) ? bots.bots : [];
-      state.canConfigureBots = Boolean(bots.canConfigure);
-      state.unread = chatState.unread || {};
-      state.roomUnread = chatState.roomUnread || {};
+      const [teamResult, roomsResult, botsResult, chatStateResult] = results;
+      const warnings = [];
+      const warningFor = (result, missingRoute, unavailable) => {
+        if (result.status === "fulfilled") return false;
+        warnings.push(result.reason?.status === 404 ? missingRoute : unavailable);
+        return true;
+      };
+      const teamUnavailable = warningFor(
+        teamResult,
+        "Каталог сотрудников не найден на сервере CRM — отображается только ваш профиль.",
+        "Каталог сотрудников временно недоступен — отображается только ваш профиль.",
+      );
+      const roomsUnavailable = warningFor(
+        roomsResult,
+        "Список групповых чатов не найден на сервере CRM.",
+        "Не удалось обновить список групповых чатов.",
+      );
+      const botsUnavailable = warningFor(
+        botsResult,
+        "Список ИИ-ботов не найден на сервере CRM.",
+        "Не удалось обновить список ИИ-ботов.",
+      );
+      warningFor(
+        chatStateResult,
+        "Состояние и счётчики непрочитанных сообщений не найдены на сервере CRM.",
+        "Не удалось обновить состояние чатов и счётчики непрочитанных сообщений.",
+      );
+
+      if (!teamUnavailable) {
+        const team = teamResult.value || {};
+        state.users = Array.isArray(team.users) ? team.users : [];
+        state.me = team.me || state.me;
+        state.canCreate = Boolean(team.canCreate);
+      } else {
+        const me = boot.profile?.user;
+        state.users = me?.id ? [me] : [];
+        if (me?.id) state.me = { ...state.me, ...me };
+        state.canCreate = false;
+      }
+      if (!roomsUnavailable) {
+        const rooms = roomsResult.value || {};
+        state.rooms = Array.isArray(rooms.rooms) ? rooms.rooms : [];
+        state.generalBotIds = Array.isArray(rooms.generalBotIds) ? rooms.generalBotIds : [];
+      }
+      if (!botsUnavailable) {
+        const bots = botsResult.value || {};
+        state.bots = Array.isArray(bots.bots) ? bots.bots : [];
+        state.canConfigureBots = Boolean(bots.canConfigure);
+      } else {
+        state.canConfigureBots = false;
+      }
+      if (chatStateResult.status === "fulfilled") {
+        const chatState = chatStateResult.value || {};
+        state.unread = chatState.unread || {};
+        state.roomUnread = chatState.roomUnread || {};
+      }
+      state.metadataWarnings = warnings;
+
       if (state.target.type === "room" && !state.rooms.some((room) => room.id === state.target.id)) {
         clearComposerForConversationSwitch();
         state.target = { type: "general", id: 0 };
@@ -187,13 +237,10 @@ export function mountTeamTab(root, ctx) {
       if (targetReset) void loadMessages({ full: true });
     } catch (err) {
       showToast(err.message || "Не удалось загрузить команду и чаты", "error");
-      if (!state.users.length) renderError(err.message);
+      if (!state.users.length && boot.profile?.user?.id) state.users = [boot.profile.user];
+      state.metadataWarnings = ["Не удалось обновить данные команды и чатов. Можно повторить загрузку."];
+      render();
     }
-  }
-
-  function renderError(message) {
-    root.innerHTML = `<div class="card"><div class="alert-box alert-error" style="display:block"><b>Не удалось открыть «Команду и чат».</b><div class="mt-1">${esc(message || "Ошибка сервера")}</div><button type="button" id="team-retry" class="btn btn-sm btn-primary mt-2">↻ Повторить</button></div></div>`;
-    root.querySelector("#team-retry").onclick = refreshMetadata;
   }
 
   async function markRead(id = state.lastId, target = { ...state.target }) {
@@ -421,6 +468,7 @@ export function mountTeamTab(root, ctx) {
             ${state.canConfigureBots ? `<button type="button" id="team-create-bot" class="btn btn-sm">＋ ИИ-бот</button>` : ""}
           </div>
         </header>
+        ${state.metadataWarnings.length ? `<div class="team-data-warning" role="status"><b>Часть данных недоступна:</b><ul>${state.metadataWarnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}</ul><button type="button" id="team-retry" class="btn btn-xs">↻ Повторить</button></div>` : ""}
         <div class="team-workspace">
           <aside class="team-sidebar">
             <div class="team-search"><span>⌕</span><input id="team-filter" class="input input-sm" placeholder="Поиск людей и чатов…" value="${esc(state.filter)}" /><button id="team-filter-clear" type="button" title="Очистить">×</button></div>
@@ -517,6 +565,7 @@ export function mountTeamTab(root, ctx) {
   }
 
   function bind() {
+    root.querySelector("#team-retry")?.addEventListener("click", () => { void refresh({ reason: "manual" }); });
     root.querySelectorAll("[data-select-type]").forEach((button) => {
       button.onclick = () => {
         const next = { type: button.dataset.selectType, id: Number(button.dataset.selectId) || 0 };

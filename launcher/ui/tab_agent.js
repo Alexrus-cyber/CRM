@@ -257,7 +257,7 @@ export function mountAgentTab(root, ctx) {
                     📎
                     <input id="ag-file-input" type="file" multiple hidden />
                   </label>
-                  <textarea id="ag-input" class="textarea" style="flex:1; min-height:46px; max-height:180px;" placeholder="Поставьте задачу Агенту… (можно просить создать сайт/скрипт, запустить проверки, делегировать субагентам)"></textarea>
+                  <textarea id="ag-input" class="textarea" style="flex:1 1 320px; min-width:220px; min-height:46px; max-height:180px;" placeholder="Поставьте задачу Агенту… (можно просить создать сайт/скрипт, запустить проверки, делегировать субагентам)"></textarea>
                   <button type="button" id="ag-to-operator-btn" class="btn btn-sm" title="Сформулировать и отправить задачу Оператору рабочего стола">🖥 В Оператор</button>
                   <button type="button" id="ag-send-btn" class="btn btn-primary" style="height:42px;">Запустить</button>
                   <button type="button" id="ag-stop-stream-btn" class="btn btn-danger" style="height:42px; display:none;">Стоп</button>
