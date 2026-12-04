@@ -506,6 +506,26 @@ export function sanitizeLinkUrl(raw) {
   return "#";
 }
 
+function markdownDownloadInfo(label, safeUrl) {
+  const relativeUrl = safeUrl.startsWith("/") && !safeUrl.startsWith("//");
+  const pathname = safeUrl.split(/[?#]/, 1)[0].toLowerCase();
+  const query = safeUrl.includes("?") ? new URLSearchParams(safeUrl.slice(safeUrl.indexOf("?") + 1).split("#", 1)[0]) : new URLSearchParams();
+  const appDownload = relativeUrl && (
+    /^\/api\/agent\/file\/\d+\/?$/i.test(pathname)
+    || /^\/api\/agent\/transcripts\/\d+\/?$/i.test(pathname)
+    || (/^\/api\/ai\/agent\/sandbox\/?$/i.test(pathname) && query.has("download"))
+  );
+  const labelLooksLikeDownload = /^\s*(?:⬇\uFE0F?|↓|⇩|⤓)/u.test(label) || /скачать|download/i.test(label);
+  if (!appDownload && !labelLooksLikeDownload) return null;
+
+  const labelFileName = label.match(/[\p{L}\p{N}_-][\p{L}\p{N}._-]*\.[\p{L}\p{N}]{1,10}/u)?.[0];
+  let queryFileName = "";
+  if (!labelFileName) {
+    try { queryFileName = String(query.get("download") || "").split(/[\\/]/).filter(Boolean).pop() || ""; } catch { /* no filename in URL */ }
+  }
+  return { appDownload, fileName: labelFileName || queryFileName || "Файл агента" };
+}
+
 export function renderMarkdown(mdText) {
   const source = String(mdText || "");
   const codeBlocks = [];
@@ -519,8 +539,16 @@ export function renderMarkdown(mdText) {
     let out = esc(line);
     out = out.replace(/`([^`\n]+)`/g, (_m, code) => `<code class="inline-code">${code}</code>`);
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
-      const safe = esc(sanitizeLinkUrl(url));
-      return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      const rawUrl = String(url).replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+      const safeUrl = sanitizeLinkUrl(rawUrl);
+      const downloadInfo = markdownDownloadInfo(label, safeUrl);
+      const linkClass = downloadInfo ? "md-download-link" : "md-link";
+      const visibleLabel = downloadInfo ? label.replace(/^\s*(?:⬇\uFE0F?|↓|⇩|⤓)\s*/u, "") || label : label;
+      const href = downloadInfo?.appDownload && !/[?&]ht=/i.test(safeUrl) ? withHtQuery(safeUrl) : safeUrl;
+      const downloadAttrs = downloadInfo?.appDownload
+        ? ` data-app-download data-dl-name="${esc(downloadInfo.fileName)}"`
+        : "";
+      return `<a class="${linkClass}" href="${esc(href)}" target="_blank" rel="noopener noreferrer"${downloadAttrs}>${visibleLabel}</a>`;
     });
     out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");

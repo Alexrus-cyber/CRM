@@ -42,6 +42,8 @@ export type LiveEvent = {
   at: number;
   /** Заполняется только для `scope: "chat"`. */
   chat?: ChatEventPayload;
+  /** Сигнализирует о физическом удалении сообщения без передачи содержимого. */
+  chatDeleted?: boolean;
 };
 
 type Listener = (event: LiveEvent) => void;
@@ -73,6 +75,11 @@ export function publishLiveEvent(scope: LiveScope, actorId?: number): void {
 /** Новое сообщение в чате — повод показать уведомление получателю. */
 export function publishChatMessage(payload: ChatEventPayload): void {
   emit({ scope: "chat", actorId: payload.senderId, at: Date.now(), chat: payload });
+}
+
+/** Попросить открытые чаты перечитать историю после удаления сообщения. */
+export function publishChatMessageDeleted(actorId: number): void {
+  emit({ scope: "chat", actorId, at: Date.now(), chatDeleted: true });
 }
 
 /** Подписка для SSE-потока. Возвращает функцию отписки. */

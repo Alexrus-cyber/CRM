@@ -131,6 +131,8 @@ export function mountTeamTab(root, ctx) {
     draft: "",
     draftRevision: 0,
     pendingFile: null,
+    pendingFilePreviewUrl: "",
+    deletingMessageIds: new Set(),
     messageScrollTop: 0,
     messageStickToBottom: true,
     navScrollTops: { people: 0, bots: 0 },
@@ -139,6 +141,51 @@ export function mountTeamTab(root, ctx) {
   };
 
   const targetKey = (target = state.target) => `${target.type}:${target.id}`;
+
+  function releasePendingFilePreview() {
+    if (state.pendingFilePreviewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(state.pendingFilePreviewUrl); } catch { /* старый WebView */ }
+    }
+    state.pendingFilePreviewUrl = "";
+  }
+
+  function setPendingFile(file) {
+    const nextFile = file || null;
+    if (state.pendingFile === nextFile) return;
+    releasePendingFilePreview();
+    state.pendingFile = nextFile;
+    if (nextFile && imageMime(nextFile.type) && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      try { state.pendingFilePreviewUrl = URL.createObjectURL(nextFile); } catch { /* показываем значок файла без миниатюры */ }
+    }
+  }
+
+  function pendingFileMarkup() {
+    const file = state.pendingFile;
+    if (!file) return "";
+    const preview = imageMime(file.type) && state.pendingFilePreviewUrl
+      ? `<img class="team-pending-file-thumb" src="${esc(state.pendingFilePreviewUrl)}" alt="" />`
+      : `<span class="team-pending-file-icon" aria-hidden="true">📎</span>`;
+    return `<div class="team-pending-file-card" role="group" aria-label="Файл для отправки">
+      ${preview}
+      <span class="team-pending-file-info"><b title="${esc(file.name || "файл")}">${esc(file.name || "файл")}</b><small>${esc(formatBytes(file.size))} · готов к отправке</small></span>
+      <button type="button" class="team-pending-file-remove" data-remove-pending-file title="Убрать вложение" aria-label="Убрать вложение">×</button>
+    </div>`;
+  }
+
+  function renderPendingFilePreview() {
+    const host = root.querySelector("#team-file-preview");
+    if (!host) return;
+    host.innerHTML = pendingFileMarkup();
+    host.hidden = !state.pendingFile;
+    const remove = host.querySelector("[data-remove-pending-file]");
+    if (remove) remove.onclick = () => {
+      const fileInput = root.querySelector("#team-file-input");
+      if (fileInput) fileInput.value = "";
+      setPendingFile(null);
+      renderPendingFilePreview();
+    };
+  }
+
   const metadataViewSignature = () => JSON.stringify({
     me: state.me,
     users: state.users,
@@ -188,7 +235,7 @@ export function mountTeamTab(root, ctx) {
     if (fileInput) fileInput.value = "";
     state.draft = "";
     state.draftRevision += 1;
-    state.pendingFile = null;
+    setPendingFile(null);
   }
 
   function selectConversation(next) {
@@ -426,6 +473,7 @@ export function mountTeamTab(root, ctx) {
       : "";
     const messages = state.messages.map((message) => {
       const mine = Number(message.senderId) === state.me.id;
+      const deleting = state.deletingMessageIds.has(Number(message.id));
       const file = message.attachment;
       const attachment = file
         ? imageMime(file.mime)
@@ -442,13 +490,19 @@ export function mountTeamTab(root, ctx) {
         : "";
       return `<article class="team-message ${mine ? "mine" : ""}" data-message-id="${Number(message.id) || 0}">
         ${!mine ? avatar({ name: message.senderName, avatarColor: message.senderColor, avatarUrl: message.senderAvatar }, 30) : ""}
-        <div class="team-bubble">${sender}${message.content ? `<div class="team-message-text">${esc(message.content)}</div>` : ""}${attachment}<div class="team-message-meta"><span>${esc(timeLabel(message.createdAt))}</span>${receipt}</div></div>
+        <div class="team-bubble">${sender}${message.content ? `<div class="team-message-text">${esc(message.content)}</div>` : ""}${attachment}<div class="team-message-meta"><span>${esc(timeLabel(message.createdAt))}</span>${receipt}${mine ? `<button type="button" class="team-message-delete" data-delete-team-message="${Number(message.id) || 0}" title="Удалить сообщение" aria-label="Удалить сообщение" ${deleting ? "disabled" : ""}>${deleting ? "Удаляем…" : "Удалить"}</button>` : ""}</div></div>
       </article>`;
     }).join("");
     const emptyState = state.loading
       ? `<div class="team-empty-messages"><span class="spinner"></span> Загружаем сообщения…</div>`
       : `<div class="team-empty-messages">Сообщений пока нет. Напишите первым!</div>`;
     host.innerHTML = `${joinNotice}${contextNotice}${state.hasOlder && !state.context ? `<div class="team-load-older"><button id="team-load-older" class="btn btn-xs" ${state.loadingOlder ? "disabled" : ""}>${state.loadingOlder ? "Загружаем…" : "↑ Более ранние сообщения"}</button></div>` : ""}${messages || emptyState}`;
+    host.querySelectorAll("[data-delete-team-message]").forEach((button) => {
+      button.onclick = () => {
+        const messageId = Number(button.getAttribute("data-delete-team-message")) || 0;
+        void deleteMessage(messageId, button);
+      };
+    });
     const olderButton = host.querySelector("#team-load-older");
     if (olderButton) olderButton.onclick = () => {
       const firstId = Number(state.messages[0]?.id || 0);
@@ -539,7 +593,7 @@ export function mountTeamTab(root, ctx) {
       state.messageStickToBottom = oldMessages.scrollHeight - oldMessages.scrollTop - oldMessages.clientHeight < 80;
     }
     const oldFile = root.querySelector("#team-file-input")?.files?.[0];
-    if (oldFile) state.pendingFile = oldFile;
+    if (oldFile) setPendingFile(oldFile);
     const filter = state.filter.trim().toLowerCase();
     const members = state.users.filter((user) => user.id !== state.me.id && (!filter || [user.name, user.email, user.position].some((v) => String(v || "").toLowerCase().includes(filter))));
     const bots = state.bots.filter((bot) => !filter || [bot.name, bot.model, bot.position].some((v) => String(v || "").toLowerCase().includes(filter)));
@@ -623,7 +677,8 @@ export function mountTeamTab(root, ctx) {
               <div class="team-compose-main">
                 ${inChatBots.length ? `<div class="team-active-bots"><span class="team-active-bots-label">✦ Боты:</span>${inChatBots.map((item) => `<button type="button" class="team-active-bot" data-call-bot="${item.userId}" ${composerDisabled || state.sending ? "disabled" : ""} title="${esc(item.replyMode === "always" ? `${item.name} отвечает на каждое сообщение (нажмите, чтобы упомянуть)` : `Упомянуть @${item.name} или отправить ему вопрос`)}">@${esc(item.name)}</button>`).join("")}</div>` : ""}
                 <textarea id="team-message-input" class="textarea" rows="2" placeholder="Написать в ${esc(title())}…" ${composerDisabled ? "disabled" : ""}></textarea>
-                <div class="team-compose-meta"><span>Enter — отправить · Shift+Enter — новая строка · файл до ${state.me.role === "super_admin" ? "25" : "5"} МБ</span><span id="team-file-name"></span></div>
+                <div id="team-file-preview" class="team-file-preview-host" ${state.pendingFile ? "" : "hidden"}>${pendingFileMarkup()}</div>
+                <div class="team-compose-meta"><span>Enter — отправить · Shift+Enter — новая строка · файл до ${state.me.role === "super_admin" ? "25" : "5"} МБ</span></div>
               </div>
               <button type="submit" id="team-send" class="btn btn-primary team-send-btn" ${sendDisabled ? "disabled" : ""}>${state.sending ? "Отправляем…" : "Отправить ↗"}</button>
             </form>
@@ -642,8 +697,7 @@ export function mountTeamTab(root, ctx) {
     updateUnreadBadges();
     const messageInput = root.querySelector("#team-message-input");
     if (messageInput) messageInput.value = state.draft;
-    const fileName = root.querySelector("#team-file-name");
-    if (fileName && state.pendingFile) fileName.textContent = `${state.pendingFile.name} · ${formatBytes(state.pendingFile.size)}`;
+    renderPendingFilePreview();
     const messageHost = root.querySelector("#team-messages");
     if (messageHost && state.messages.length) {
       messageHost.scrollTop = state.messageStickToBottom ? messageHost.scrollHeight : state.messageScrollTop;
@@ -781,9 +835,8 @@ export function mountTeamTab(root, ctx) {
     const fileInput = root.querySelector("#team-file-input");
     fileInput.onchange = () => {
       const file = fileInput.files?.[0] || null;
-      state.pendingFile = file;
-      const name = root.querySelector("#team-file-name");
-      name.textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "";
+      setPendingFile(file);
+      renderPendingFilePreview();
     };
     const messageInput = root.querySelector("#team-message-input");
     messageInput.oninput = () => { state.draft = messageInput.value; state.draftRevision += 1; };
@@ -939,6 +992,35 @@ export function mountTeamTab(root, ctx) {
     }
   }
 
+  async function deleteMessage(messageId, button) {
+    const message = state.messages.find((item) => Number(item.id) === messageId);
+    if (!message || Number(message.senderId) !== state.me.id || state.deletingMessageIds.has(messageId)) return;
+
+    state.deletingMessageIds.add(messageId);
+    if (button) { button.disabled = true; button.textContent = "Удаляем…"; }
+    try {
+      const confirmed = await confirmDialog({
+        title: "Удалить сообщение?",
+        message: "Сообщение и прикреплённый файл будут удалены без возможности восстановления.",
+        confirmLabel: "Удалить",
+        cancelLabel: "Оставить",
+      });
+      if (!confirmed) return;
+
+      await apiJson("/api/chat", { method: "DELETE", body: JSON.stringify({ messageId }) });
+      state.messages = state.messages.filter((item) => Number(item.id) !== messageId);
+      state.results = state.results.filter((item) => Number(item.id) !== messageId);
+      renderMessages();
+      showToast("Сообщение удалено", "ok");
+    } catch (err) {
+      showToast(err.message || "Не удалось удалить сообщение", "error");
+    } finally {
+      state.deletingMessageIds.delete(messageId);
+      const currentButton = root.querySelector(`[data-delete-team-message="${messageId}"]`);
+      if (currentButton) { currentButton.disabled = false; currentButton.textContent = "Удалить"; }
+    }
+  }
+
   async function sendMessage({ triggerBotId = 0, contentOverride } = {}) {
     if (state.sending) return;
     const input = root.querySelector("#team-message-input");
@@ -983,10 +1065,9 @@ export function mountTeamTab(root, ctx) {
         const currentFileInput = root.querySelector("#team-file-input");
         const currentFile = currentFileInput?.files?.[0] || state.pendingFile || null;
         if (file && currentFile === file) {
-          state.pendingFile = null;
+          setPendingFile(null);
           if (currentFileInput) currentFileInput.value = "";
-          const fileName = root.querySelector("#team-file-name");
-          if (fileName) fileName.textContent = "";
+          renderPendingFilePreview();
         }
         await loadMessages({ full: true });
       }
@@ -1234,6 +1315,9 @@ export function mountTeamTab(root, ctx) {
         void refreshMetadata();
       } else {
         void refreshMetadata();
+        if (event.chatDeleted && !state.context && !state.loadingAround) {
+          void loadMessages({ full: true, preserveScroll: true });
+        }
       }
     } else if (event.scope === "users") {
       void refreshMetadata();
@@ -1262,6 +1346,7 @@ export function mountTeamTab(root, ctx) {
     },
     destroy() {
       state.destroyed = true;
+      releasePendingFilePreview();
       if (state.eventCleanup) state.eventCleanup();
       if (state.searchTimer) clearTimeout(state.searchTimer);
     },

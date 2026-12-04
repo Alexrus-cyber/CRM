@@ -210,6 +210,24 @@ export async function insertMessage(
   return toNum(row?.id);
 }
 
+/** Удалить только собственное сообщение и убрать связанные с ним файлы из хранилища. */
+export async function deleteChatMessageByAuthor(messageId: number, senderId: number): Promise<boolean> {
+  const attachments = await q<{ storage_key: string }>(sql`
+    select a.storage_key
+    from message_attachments a
+    join messages m on m.id = a.message_id
+    where m.id = ${messageId} and m.sender_id = ${senderId}`);
+  const deleted = await q1<{ id: number }>(sql`
+    delete from messages where id = ${messageId} and sender_id = ${senderId} returning id`);
+  if (!deleted) return false;
+
+  for (const attachment of attachments) {
+    const storageKey = String(attachment.storage_key || "");
+    if (storageKey) await deleteStoredFile(storageKey);
+  }
+  return true;
+}
+
 /** Вложение к сообщению сохраняется в файловом хранилище (`storage_key`), не раздувая БД. */
 export async function insertMessageAttachment(
   messageId: number,

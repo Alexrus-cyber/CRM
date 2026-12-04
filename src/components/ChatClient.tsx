@@ -434,9 +434,9 @@ export function ChatClient({
     return subscribeAppEvents({
       onUpdate: (raw) => {
         try {
-          const payload = JSON.parse(raw) as { scope?: string };
+          const payload = JSON.parse(raw) as { scope?: string; chatDeleted?: boolean };
           if (payload.scope === "chat") {
-            if (!contextRef.current) void load(false);
+            if (!contextRef.current) void load(Boolean(payload.chatDeleted));
             void refreshUnread();
             void refreshMetadata();
           } else if (payload.scope === "users") {
