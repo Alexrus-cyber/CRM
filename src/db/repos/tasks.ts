@@ -265,6 +265,17 @@ export async function getTask(id: number): Promise<TaskRow | null> {
   return row ? mapTask(row) : null;
 }
 
+export async function listClosedTasksForExport({
+  afterId, limit, from, to,
+}: { afterId: number; limit: number; from?: string; to?: string }): Promise<TaskRow[]> {
+  const rows = await q(sql`select ${TASK_SELECT} ${TASK_FROM}
+    where t.status = 'closed' and t.id > ${afterId}
+    ${from ? sql`and t.deadline >= ${from}` : sql.empty()}
+    ${to ? sql`and t.deadline <= ${to}` : sql.empty()}
+    order by t.id asc limit ${limit}`);
+  return rows.map(mapTask);
+}
+
 export async function getTaskAccess(id: number): Promise<TaskAccessRow | null> {
   const row = await q1(sql`select id, title, author_id, assignee_id, status, priority, deadline, deadline_time, accepted_at,
       hours, completed_at, closed_at

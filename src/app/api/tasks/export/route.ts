@@ -3,7 +3,8 @@ import type { SheetData } from "write-excel-file/node";
 import { getCurrentUser } from "@/lib/auth";
 import { getVisibleTasks } from "@/lib/data";
 import { listExportedTaskIds, markTasksExported } from "@/db/repo";
-import { addBusinessDays, dateToStr, formatDate, formatDateTime, canManageData } from "@/lib/utils";
+import { toTaskExportRow } from "@/lib/taskExport";
+import { dateToStr, formatDate, formatDateTime, canManageData } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -72,29 +73,21 @@ export async function GET(req: Request) {
     fontWeight: "bold" as const,
   }));
 
-  const bodyRows = selected.map((t) => {
-    const planDays = t.hours > 0 ? Math.max(1, Math.ceil(t.hours / 8)) : 0;
-    const startDay = dateToStr(new Date(t.createdAt));
-    const plannedDeadline = planDays > 0 ? addBusinessDays(startDay, planDays) : startDay;
-    const finished = t.completedAt ?? t.closedAt;
-    const finishedDay = finished ? dateToStr(new Date(finished)) : null;
-    const onTime = finishedDay ? finishedDay <= t.deadline : false;
-    return [
-      { value: t.title, type: String },
-      { value: t.assigneeName, type: String },
-      { value: t.authorName, type: String },
-      { value: t.counterpartyName ?? "", type: String },
-      { value: t.counterpartyInn ?? "", type: String },
-      { value: t.counterpartyKpp ?? "", type: String },
-      { value: formatDate(t.deadline), type: String },
-      { value: Number(t.hours), type: Number },
-      { value: planDays, type: Number },
-      { value: t.completedAt ? formatDateTime(t.completedAt) : "", type: String },
-      { value: t.closedAt ? formatDateTime(t.closedAt) : "", type: String },
-      { value: formatDate(plannedDeadline), type: String },
-      { value: onTime ? "Да" : "Нет", type: String },
-    ];
-  });
+  const bodyRows = selected.map(toTaskExportRow).map((row) => [
+    { value: row.title, type: String },
+    { value: row.assigneeName, type: String },
+    { value: row.authorName, type: String },
+    { value: row.counterpartyName ?? "", type: String },
+    { value: row.counterpartyInn ?? "", type: String },
+    { value: row.counterpartyKpp ?? "", type: String },
+    { value: formatDate(row.deadline), type: String },
+    { value: row.hours, type: Number },
+    { value: row.planDays, type: Number },
+    { value: row.completedAt ? formatDateTime(row.completedAt) : "", type: String },
+    { value: row.closedAt ? formatDateTime(row.closedAt) : "", type: String },
+    { value: formatDate(row.plannedDeadline), type: String },
+    { value: row.onTime ? "Да" : "Нет", type: String },
+  ]);
 
   const sheetData: SheetData = [headerRow, ...bodyRows];
   const generated = await writeXlsxFile(sheetData, {
