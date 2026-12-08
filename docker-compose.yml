@@ -14,6 +14,7 @@ services:
       CRM_STORAGE_DIR: /app/data/storage
       DATABASE_URL: ${DATABASE_URL:-}
       CRM_SECRET: ${CRM_SECRET:?Set CRM_SECRET in .env}
+      CRM_1C_EXPORT_TOKEN: ${CRM_1C_EXPORT_TOKEN:-}
       CRM_ADMIN_EMAIL: ${CRM_ADMIN_EMAIL:-admin@crm.local}
       CRM_ADMIN_NAME: ${CRM_ADMIN_NAME:-Главный администратор}
       CRM_ADMIN_PASSWORD: ${CRM_ADMIN_PASSWORD:-}
