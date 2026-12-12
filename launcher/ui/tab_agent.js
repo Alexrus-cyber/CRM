@@ -88,19 +88,7 @@ export function mountAgentTab(root, ctx) {
     captcha: null,
     captchaBusy: false,
     captchaMessage: "",
-    sessionImages: {
-      expanded: false,
-      hasServerReport: false,
-      visionEnabled: true,
-      maxImagesPerStep: 3,
-      scope: "orchestrator",
-      actorName: "Агент",
-      step: 0,
-      previews: new Map(),
-      active: [],
-      evicted: [],
-      evictedCount: 0,
-    },
+    sessionImages: newSessionImages(),
 
     sandbox: { available: false, files: [], items: [], rootFiles: [], projects: [], processes: [], totalProjects: 0, totalFiles: 0, totalSize: 0, root: "" },
     sandboxProject: String(savedAg.sandboxProject || ""),
@@ -497,22 +485,64 @@ export function mountAgentTab(root, ctx) {
     };
   }
 
-  function resetSessionImagesState() {
-    st.sessionImages.hasServerReport = false;
-    st.sessionImages.visionEnabled = true;
-    st.sessionImages.maxImagesPerStep = 3;
-    st.sessionImages.scope = "orchestrator";
-    st.sessionImages.actorName = "Агент";
-    st.sessionImages.step = 0;
-    st.sessionImages.active = [];
-    st.sessionImages.evicted = [];
-    st.sessionImages.evictedCount = 0;
-    st.sessionImages.previews.clear();
+  function newSessionImages() {
+    return {
+      expanded: true,
+      hasServerReport: false,
+      visionEnabled: true,
+      maxImagesPerStep: 3,
+      scope: "orchestrator",
+      actorName: "Агент",
+      step: 0,
+      previews: new Map(),
+      active: [],
+      evicted: [],
+      evictedCount: 0,
+    };
   }
 
-  function applyActiveImagesEvent(data) {
+  // The stream owns its messages and previews even while another chat is visible.
+  let liveRun = null;
+  let selection = 0;
+  let starting = false;
+  const drafts = new Map();
+  const readingFiles = new WeakMap();
+  const recentRuns = new Map();
+
+  function switchConversation(id) {
+    if (id === st.activeConvId) return;
+    const input = root.querySelector("#ag-input");
+    if (input.value || st.pendingFiles.length || readingFiles.has(st.pendingFiles)) {
+      drafts.set(st.activeConvId, { text: input.value, files: st.pendingFiles });
+    }
+    const draft = drafts.get(id);
+    input.value = draft?.text || "";
+    st.pendingFiles = draft?.files || [];
+    drafts.delete(id);
+    st.activeConvId = id;
+    st.messages = [];
+    st.sessionImages = recentRuns.get(id)?.images || newSessionImages();
+    st.reasoningScroll.clear();
+    st.openDetails.clear();
+    st.chatScroll.sticky = true;
+    elMsgs.replaceChildren();
+    renderPendingAtts();
+    renderRunControls();
+  }
+
+  function renderRunControls() {
+    const here = liveRun && liveRun.id === st.activeConvId;
+    const send = root.querySelector("#ag-send-btn");
+    send.style.display = here ? "none" : "";
+    send.disabled = Boolean(liveRun);
+    send.title = liveRun && !here ? "Агент работает в другом чате" : "";
+    root.querySelector("#ag-stop-stream-btn").style.display = here ? "" : "none";
+    renderApprovals();
+    renderCaptcha();
+  }
+
+  function applyActiveImagesEvent(data, si) {
     if (!data || typeof data !== "object") return;
-    const si = st.sessionImages;
     si.hasServerReport = true;
     if (typeof data.visionEnabled === "boolean") si.visionEnabled = data.visionEnabled;
     if (Number.isFinite(Number(data.maxImagesPerStep))) si.maxImagesPerStep = Number(data.maxImagesPerStep);
@@ -540,7 +570,7 @@ export function mountAgentTab(root, ctx) {
     si.active = Array.isArray(data.images) ? data.images.map(mapItem) : [];
     si.evicted = Array.isArray(data.evicted) ? data.evicted.map(mapItem) : [];
     si.evictedCount = Number(data.evictedCount ?? si.evicted.length) || 0;
-    renderSessionImagesBar();
+    if (si === st.sessionImages) renderSessionImagesBar();
   }
 
   function collectFallbackMessageImages() {
@@ -688,33 +718,22 @@ export function mountAgentTab(root, ctx) {
 
     const allPreviewItems = [...draftImages, ...activeImages, ...evictedImages];
     const activeTotal = activeImages.length + draftImages.length;
-    const stripSource = (draftImages.length || activeImages.length) ? [...draftImages, ...activeImages] : evictedImages;
-
+    const omitted = si.hasServerReport ? Math.max(0, si.evictedCount - si.evicted.length) : 0;
+    const hiddenCount = evictedImages.length + omitted;
     elSessionImages.innerHTML = `
       <div class="session-images-head">
-        <div class="row" style="gap:6px;">
-          <span>🖼 <b>Картинки в сеансе:</b></span>
-          ${si.visionEnabled
-            ? `<span class="badge ${activeTotal > 0 ? "badge-emerald" : ""}">Активных: ${activeImages.length}${draftImages.length ? ` + ${draftImages.length} к отправке` : ""}</span>`
-            : `<span class="badge badge-red">🚫 Модель отключила vision (0 активных)</span>`}
-          ${evictedImages.length ? `<span class="badge">Скрытых: ${evictedImages.length}</span>` : ""}
-          ${si.hasServerReport ? `<span class="muted" style="font-size:10.5px;">(${esc(si.actorName)} · шаг ${si.step}${si.maxImagesPerStep ? ` · макс. ${si.maxImagesPerStep}/шаг` : ""})</span>` : ""}
+        <div class="row" style="gap:6px; flex-wrap:wrap;">
+          ${si.expanded ? "<b>Картинки в сеансе</b>" : ""}
+          <span class="badge ${activeTotal ? "badge-emerald" : ""}">Активных: ${activeImages.length}</span>
+          <span class="badge">Скрытых: ${hiddenCount}</span>
+          ${si.expanded && draftImages.length ? `<span class="badge">К отправке: ${draftImages.length}</span>` : ""}
+          ${si.expanded && !si.visionEnabled ? '<span class="badge badge-red">Модель не принимает изображения</span>' : ""}
+          ${si.expanded && si.hasServerReport ? `<span class="muted">${esc(si.actorName)} · шаг ${si.step} · макс. ${si.maxImagesPerStep}/шаг</span>` : ""}
         </div>
-        <button type="button" class="btn btn-xs btn-ghost" data-toggle-si-grid>
-          ${si.expanded ? "Свернуть ▴" : `Все (${totalCount}) ▾`}
+        <button type="button" class="btn btn-xs btn-ghost" data-toggle-si-grid aria-expanded="${si.expanded}">
+          ${si.expanded ? "Свернуть ▴" : "Развернуть ▾"}
         </button>
       </div>
-      ${!si.expanded && stripSource.length ? `
-        <div class="session-images-strip">
-          ${stripSource.map((it, i) => `
-            <div class="session-img-mini ${it.status === "draft" ? "is-draft" : (it.status === "evicted" ? "is-evicted" : "")}" data-si-open="${esc(it.key)}" title="${esc(`${it.label} — ${it.source}`)}">
-              ${it.preview ? `<img src="${esc(it.preview)}" alt="" />` : `<span>🖼</span>`}
-              <span class="session-img-mini-name">${esc(it.label)}</span>
-              ${it.status === "draft" ? `<span class="session-img-badge session-img-badge-draft">черновик</span>` : (it.status === "evicted" ? `<span class="session-img-badge session-img-badge-evicted">скрыта</span>` : `<span class="session-img-badge session-img-badge-active">в контексте</span>`)}
-            </div>
-          `).join("")}
-        </div>
-      ` : ""}
       ${si.expanded ? `
         <div class="session-img-grid">
           ${allPreviewItems.length ? allPreviewItems.map((it) => `
@@ -778,7 +797,7 @@ export function mountAgentTab(root, ctx) {
   }
 
   function renderApprovals() {
-    if (!st.approvals.length) {
+    if (!st.approvals.length || liveRun?.id !== st.activeConvId) {
       elApprovals.innerHTML = "";
       return;
     }
@@ -826,7 +845,7 @@ export function mountAgentTab(root, ctx) {
   }
 
   function renderCaptcha() {
-    const challenge = st.captcha;
+    const challenge = liveRun?.id === st.activeConvId ? st.captcha : null;
     if (!challenge) {
       elCaptcha.innerHTML = "";
       return;
@@ -1174,6 +1193,7 @@ export function mountAgentTab(root, ctx) {
   }
 
   function updateAgentStreamingInPlace(ev, msgIdx, aMsg, extraIdx = -1) {
+    if (st.messages[msgIdx] !== aMsg) return false;
     const bubble = elMsgs.querySelector(`[data-ag-msg="${msgIdx}"]`);
     if (!bubble) return false;
     let handled = false;
@@ -1265,7 +1285,7 @@ export function mountAgentTab(root, ctx) {
           <div class="list-item ${c.id === st.activeConvId ? "active" : ""}" data-ag-conv="${c.id}">
             <div style="min-width:0; flex:1;">
               <div style="font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(c.title)}</div>
-              <div class="muted" style="font-size:10px;">${c.messagesCount || 0} сообщ.</div>
+              <div class="muted" style="font-size:10px;">${liveRun?.id === c.id ? "● Агент работает" : (c.messagesCount || 0) + " сообщ."}</div>
             </div>
             <div class="list-item-actions">
               <button type="button" class="btn btn-xs btn-ghost" data-rename-ag-conv="${c.id}" title="Переименовать чат">✎</button>
@@ -1294,6 +1314,7 @@ export function mountAgentTab(root, ctx) {
         ev.stopPropagation();
         const id = Number(b.getAttribute("data-del-ag-conv"));
         const c = st.conversations.find((x) => x.id === id);
+        if (liveRun?.id === id) return showToast("Сначала остановите агента в этом чате", "error");
         const ok = await confirmDialog({
           title: "Удалить чат Агента?",
           message: `Удалить сессию «${c?.title || `#${id}`}» и всю историю сообщений?`,
@@ -1302,14 +1323,13 @@ export function mountAgentTab(root, ctx) {
         if (!ok) return;
         try {
           await apiJson(`/api/agent/conversations/${id}`, { method: "DELETE" });
+          selection++;
           if (st.activeConvId === id) {
-            st.activeConvId = 0;
-            st.messages = [];
-            st.reasoningScroll.clear();
-            st.chatScroll.sticky = true;
-            resetSessionImagesState();
+            switchConversation(0);
             renderAgentMessages();
           }
+          drafts.delete(id);
+          recentRuns.delete(id);
           await refreshConvs();
           showToast("Чат Агента удалён", "ok");
         } catch (err) {
@@ -1374,9 +1394,20 @@ export function mountAgentTab(root, ctx) {
   }
 
   async function loadConv(id, opts = {}) {
+    const ticket = opts.quiet ? selection : ++selection;
+    if (liveRun?.id === id) {
+      if (opts.quiet) return;
+      switchConversation(id);
+      st.messages = liveRun.messages;
+      st.sessionImages = liveRun.images;
+      renderConvList();
+      renderAgentMessages();
+      return;
+    }
     try {
       const res = await apiJson(`/api/agent/conversations/${id}`);
-      const previous = st.messages;
+      if (ticket !== selection || liveRun?.id === id || (opts.quiet && st.activeConvId !== id)) return;
+      const previous = st.activeConvId === id ? st.messages : recentRuns.get(id)?.messages || [];
       let incoming = (res.messages || []).map((m) => {
         let acts = [];
         try { acts = typeof m.actions === "string" ? JSON.parse(m.actions || "[]") : (Array.isArray(m.actions) ? m.actions : []); } catch {}
@@ -1419,7 +1450,7 @@ export function mountAgentTab(root, ctx) {
       if (shouldPreserveTrailingAssistantDraft(
         previous,
         incoming,
-        Boolean(opts.preserveAssistantDraft && st.activeConvId === id),
+        Boolean(opts.preserveAssistantDraft || recentRuns.get(id)?.unsaved),
       )) {
         // Если поток оборвался раньше сохранения, не стираем локальный ответ/действия;
         // следующая сверка подменит их финальной записью из CRM.
@@ -1433,7 +1464,7 @@ export function mountAgentTab(root, ctx) {
       ) {
         return;
       }
-      st.activeConvId = id;
+      switchConversation(id);
       st.messages = incoming.map((message, index) => {
         const old = previous[index];
         if (!old || old.role !== message.role || old.content !== message.content) return message;
@@ -1454,7 +1485,6 @@ export function mountAgentTab(root, ctx) {
       if (!opts.quiet) {
         st.reasoningScroll.clear();
         st.chatScroll.sticky = true;
-        resetSessionImagesState();
       }
       renderConvList();
       renderAgentMessages();
@@ -1469,9 +1499,10 @@ export function mountAgentTab(root, ctx) {
       method: "POST",
       body: JSON.stringify({ kind: "agent", title: titleHint.slice(0, 80) }),
     });
-    st.activeConvId = res.conversation.id;
+    const id = res.conversation.id;
+    if (!st.activeConvId) st.activeConvId = id;
     await refreshConvs();
-    return st.activeConvId;
+    return id;
   }
 
   function syncAgentSettingsFromDom() {
@@ -1551,13 +1582,24 @@ export function mountAgentTab(root, ctx) {
   }
 
   async function sendAgentMessage() {
-    if (st.streaming) return;
+    if (starting || liveRun) return;
+    if (readingFiles.has(st.pendingFiles)) return showToast("Дождитесь загрузки вложений", "error");
     syncAgentSettingsFromDom();
     const inp = root.querySelector("#ag-input");
     const text = inp.value.trim();
     if (!text && !st.pendingFiles.length) return;
 
-    const convId = await ensureConvId(text || "Запуск с файлами");
+    starting = true;
+    let convId;
+    try {
+      convId = await ensureConvId(text || "Запуск с файлами");
+    } catch (err) {
+      return showToast(err.message, "error");
+    } finally {
+      starting = false;
+    }
+    if (st.activeConvId !== convId) return;
+    selection++;
     const attachments = st.pendingFiles.map((f) => ({
       name: f.name,
       text: f.text || "",
@@ -1575,6 +1617,13 @@ export function mountAgentTab(root, ctx) {
     const aMsg = { role: "assistant", content: "", reasoning: "", actions: [], subagents: [], overseer: [], files: [], streaming: true, status: "запуск…" };
     const aMsgIdx = st.messages.length;
     st.messages.push(aMsg);
+    const run = { id: convId, messages: st.messages, images: st.sessionImages };
+    liveRun = run;
+    recentRuns.delete(convId);
+    recentRuns.set(convId, run);
+    // Keep only a few completed sessions with potentially large image previews.
+    if (recentRuns.size > 3) recentRuns.delete(recentRuns.keys().next().value);
+    renderConvList();
     inp.value = "";
     st.pendingFiles = [];
     renderPendingAtts();
@@ -1588,8 +1637,7 @@ export function mountAgentTab(root, ctx) {
 
     st.streaming = true;
     st.abortCtrl = new AbortController();
-    root.querySelector("#ag-send-btn").style.display = "none";
-    root.querySelector("#ag-stop-stream-btn").style.display = "";
+    renderRunControls();
 
     try {
       const res = await apiFetch("/api/ai/agent", {
@@ -1645,7 +1693,7 @@ export function mountAgentTab(root, ctx) {
         if (ev === "__keepalive__" || !data) return;
         let inPlaceOk = false;
         if (ev === "active_images") {
-          applyActiveImagesEvent(data);
+          applyActiveImagesEvent(data, run.images);
           return;
         } else if (ev === "status") {
           aMsg.status = data.message || data.stage || data.text || "";
@@ -1818,7 +1866,7 @@ export function mountAgentTab(root, ctx) {
           aMsg.error = true;
           aMsg.content += `\n\nОшибка: ${data.error || data.message || "сбой"}`;
         }
-        if (!inPlaceOk) renderAgentMessages();
+        if (!inPlaceOk && st.messages === run.messages) renderAgentMessages();
       });
     } catch (err) {
       if (err.name !== "AbortError") {
@@ -1828,7 +1876,6 @@ export function mountAgentTab(root, ctx) {
       }
     } finally {
       aMsg.streaming = false;
-      st.streaming = false;
       st.abortCtrl = null;
       if (st.captcha) {
         st.captcha = null;
@@ -1836,10 +1883,8 @@ export function mountAgentTab(root, ctx) {
         st.captchaMessage = "";
         renderCaptcha();
       }
-      root.querySelector("#ag-send-btn").style.display = "";
-      root.querySelector("#ag-stop-stream-btn").style.display = "none";
-      await refreshSandbox();
-      renderAgentMessages();
+      if (st.messages === run.messages) renderAgentMessages();
+      void refreshSandbox();
       const subReportsForDb = (aMsg.subagents || []).map((s) => ({
         type: "subagent_report",
         runKey: s.runKey,
@@ -1861,7 +1906,7 @@ export function mountAgentTab(root, ctx) {
         ...(f.sandboxPath ? { sandboxPath: f.sandboxPath } : {}),
       }));
       let assistantSaved = false;
-      if (aMsg.content || cleanActsForDb.length || cleanFilesForDb.length) {
+      if (aMsg.content || aMsg.reasoning || cleanActsForDb.length || cleanFilesForDb.length) {
         try {
           await apiJson(`/api/agent/conversations/${convId}/messages`, {
             method: "POST",
@@ -1879,7 +1924,13 @@ export function mountAgentTab(root, ctx) {
           /* оставляем живой ответ в интерфейсе и повторим чтение истории фоном */
         }
       }
-      await refreshConvs({ background: true, syncActive: true, preserveAssistantDraft: !assistantSaved });
+      run.unsaved = !assistantSaved;
+      liveRun = null;
+      st.streaming = false;
+      st.approvals = [];
+      renderRunControls();
+      renderConvList();
+      await refreshConvs({ background: true });
       if (st.activeConvId === convId) {
         await loadConv(convId, { quiet: true, preserveAssistantDraft: !assistantSaved });
       }
@@ -1914,14 +1965,19 @@ export function mountAgentTab(root, ctx) {
   }
 
   async function addAgentFiles(files) {
-    for (const f of files) {
+    const pending = st.pendingFiles;
+    readingFiles.set(pending, (readingFiles.get(pending) || 0) + 1);
+    for (const f of Array.from(files)) {
       try {
-        st.pendingFiles.push(await readBrowserFileToAttachment(f));
+        pending.push(await readBrowserFileToAttachment(f));
       } catch (err) {
         showToast(err.message, "error");
       }
     }
-    renderPendingAtts();
+    const remaining = readingFiles.get(pending) - 1;
+    if (remaining) readingFiles.set(pending, remaining);
+    else readingFiles.delete(pending);
+    if (st.pendingFiles === pending) renderPendingAtts();
   }
 
   root.querySelector("#ag-file-input").onchange = (ev) => { addAgentFiles(ev.target.files); ev.target.value = ""; };
@@ -1962,11 +2018,9 @@ export function mountAgentTab(root, ctx) {
       confirmLabel: "Создать",
     });
     if (chosen === null) return;
-    st.activeConvId = 0;
-    st.messages = [];
-    st.reasoningScroll.clear();
-    st.chatScroll.sticky = true;
-    resetSessionImagesState();
+    selection++;
+    switchConversation(0);
+    renderAgentMessages();
     await ensureConvId(chosen.trim() || "Новый чат");
     renderAgentMessages();
   };
@@ -2000,7 +2054,8 @@ export function mountAgentTab(root, ctx) {
         method: "POST",
         body: JSON.stringify({ kind: "agent", title: `Продолжение: ${activeTitle}`.slice(0, 80) }),
       });
-      st.activeConvId = convRes.conversation.id;
+      selection++;
+      switchConversation(convRes.conversation.id);
       st.messages = [{ role: "assistant", content: `### Конспект прошлого чата\n\n${res.summary}` }];
       await refreshConvs();
       renderAgentMessages();
@@ -3793,5 +3848,5 @@ export function mountAgentTab(root, ctx) {
   loadRagAndGithub();
   apiJson("/api/ai/agent").then(renderAgentHealth).catch(() => {});
 
-  return { refresh: refreshAll };
+  return { refresh: refreshAll, addFiles: addAgentFiles };
 }

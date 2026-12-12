@@ -203,7 +203,7 @@ export const taskInputSchema = z.object({
   description: z.string().optional(),
   assigneeId: z.number().int().positive("Выберите исполнителя"),
   counterpartyId: z.number().int().positive().nullable().optional(),
-  deadline: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Укажите срок"),
+  deadline: z.iso.date("Укажите корректную дату"),
   deadlineTime: z.string().nullable().optional(),
   hours: z.number().finite().min(0).default(0),
   status: taskStatusSchema,

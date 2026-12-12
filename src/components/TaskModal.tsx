@@ -81,6 +81,7 @@ function TaskModalInner({
 
   const isNew = !task;
   const isOwner = isNew || canManageData(me.role) || task?.authorId === me.id;
+  const canSchedule = isOwner || task?.assigneeId === me.id;
   const canClose = isOwner;
   const canDelete = !isNew && isOwner;
   const canAccept = !!task && task.status === "new" && !task.acceptedAt &&
@@ -242,18 +243,17 @@ function TaskModalInner({
           />
         </Field>
         <Field label="Дата *">
-          <Input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} disabled={!isOwner} />
+          <Input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} disabled={!canSchedule} />
         </Field>
         <Field label="Время (на какое назначена)">
           <div className="flex min-w-0 gap-2">
-            <Input type="time" value={deadlineTime} onChange={(e) => setDeadlineTime(e.target.value)} disabled={!isOwner} className="min-w-0 flex-1" />
+            <Input type="time" value={deadlineTime} onChange={(e) => setDeadlineTime(e.target.value)} disabled={!canSchedule} className="min-w-0 flex-1" />
             <Button
               type="button"
               variant="secondary"
-              size="sm"
               className="shrink-0 px-2"
               onClick={() => setDeadlineTime("")}
-              disabled={!isOwner || deadlineTime === ""}
+              disabled={!canSchedule || deadlineTime === ""}
               title="Без точного времени"
             >
               <Clock size={14} />
@@ -308,7 +308,7 @@ function TaskModalInner({
       {task && <TaskChat taskId={task.id} me={me} />}
 
       {!isOwner && (
-        <p className="mt-3 text-xs text-muted">Вы исполнитель этой задачи: можно менять статус, часы и описание. Остальные поля редактирует автор или администратор.</p>
+        <p className="mt-3 text-xs text-muted">Вы исполнитель этой задачи: можно менять дату, время, статус, плановые часы и описание. Остальные поля редактирует автор или администратор.</p>
       )}
       {error && <p className="mt-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500">{error}</p>}
     </Modal>

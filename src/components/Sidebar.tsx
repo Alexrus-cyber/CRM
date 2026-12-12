@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { subscribeAppEvents } from "@/lib/clientEvents";
+import { mountNotificationCenter } from "../../launcher/ui/notification_center.js";
+import { usePathname, useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
   LayoutDashboard,
   Building2,
@@ -69,13 +71,41 @@ export type SidebarUser = {
 
 export function Sidebar({ user, dbLabel }: { user: SidebarUser; dbLabel?: string }) {
   const pathname = usePathname();
+  const desktopBell = useRef<HTMLDivElement>(null);
+  const mobileBell = useRef<HTMLDivElement>(null);
+  const router = useRouter();
+  useEffect(() => {
+    if (!desktopBell.current || !mobileBell.current) return;
+    return mountNotificationCenter({
+      hosts: [desktopBell.current, mobileBell.current],
+      userId: user.id,
+      request: async (url, options) => {
+        const response = await fetch(url, {
+          ...options, cache: "no-store", headers: { "Content-Type": "application/json" },
+        });
+        if (!response.ok) throw new Error("Ошибка загрузки уведомлений");
+        return response.json();
+      },
+      subscribe: (refresh) => subscribeAppEvents({
+        onUpdate: (raw) => {
+          if (["tasks", "chat"].includes(JSON.parse(raw).scope)) refresh();
+        },
+      }),
+      navigate: (item) => {
+        if (item.taskId) router.push("/tasks?task=" + item.taskId);
+        else if (item.roomId) router.push("/team?room=" + item.roomId);
+        else router.push("/team?chat=" + (item.recipientId === null ? 0 : item.senderId));
+      },
+    });
+  }, [router, user.id]);
   const isActive = (href: string) => pathname === href || pathname.startsWith(href + "/");
 
   return (
     <>
       {/* Desktop sidebar */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col border-r border-border bg-sidebar px-4 py-5 lg:flex">
-        <Link href="/dashboard" className="mb-8 flex items-center gap-3 px-2">
+        <div className="mb-8 flex items-center justify-between gap-1">
+          <Link href="/dashboard" className="flex items-center gap-2">
           <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#7c5cff] to-[#a78bfa] text-white shadow-[0_8px_24px_-8px_var(--glow)]">
             <Sparkles size={18} />
           </span>
@@ -83,7 +113,9 @@ export function Sidebar({ user, dbLabel }: { user: SidebarUser; dbLabel?: string
             <p className="text-sm font-semibold leading-tight">Nova CRM</p>
             <p className="text-[11px] text-muted">Задачи · Команда · Клиенты</p>
           </div>
-        </Link>
+          </Link>
+          <div ref={desktopBell} className="shrink-0" />
+        </div>
 
         <nav className="flex flex-1 flex-col gap-1">
           {NAV.map(({ href, label, icon: Icon }) => {
@@ -138,6 +170,7 @@ export function Sidebar({ user, dbLabel }: { user: SidebarUser; dbLabel?: string
           <span className="truncate text-sm font-semibold">Nova CRM</span>
         </Link>
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <div ref={mobileBell} />
           <ThemeToggle compact />
           <form action={logoutAction}>
             <button className="flex h-9 w-9 items-center justify-center rounded-xl border border-border bg-card2 text-muted" title="Выйти">
@@ -151,7 +184,7 @@ export function Sidebar({ user, dbLabel }: { user: SidebarUser; dbLabel?: string
       </header>
 
       {/* Mobile bottom nav */}
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-7 border-t border-border bg-sidebar/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-[1fr_1fr_1.22fr_1fr_1fr_.7fr_1fr] border-t border-border bg-sidebar/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden">
         {NAV.map(({ href, label, short, icon: Icon }) => {
           const active = isActive(href);
           return (
@@ -161,7 +194,7 @@ export function Sidebar({ user, dbLabel }: { user: SidebarUser; dbLabel?: string
               aria-label={label}
               title={label}
               className={cn(
-                "flex min-w-0 flex-col items-center gap-0.5 px-0.5 py-1.5 text-[9px] font-medium min-[360px]:text-[10px]",
+                "flex min-w-0 flex-col items-center gap-0.5 px-0.5 py-1.5 text-[9px] font-medium min-[360px]:text-[10px] sm:text-xs",
                 active ? "text-accent2" : "text-muted",
               )}
             >

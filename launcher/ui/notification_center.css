@@ -1,0 +1,26 @@
+.nc-bell, .nc-panel button { cursor: pointer; font: inherit; color: inherit; background: transparent; border: 0; padding: 0; }
+.nc-bell { position: relative; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 12px; color: var(--text); border: 1px solid var(--border); background: var(--card-2); }
+.nc-bell span { position: absolute; top: -5px; right: -6px; padding: 1px 5px; min-width: 17px; border-radius: 12px; color: white; background: #6942df; font-size: 10px; font-weight: 700; line-height: 15px; }
+.nc-panel { margin: auto; padding: 0; width: min(480px, calc(100vw - 24px)); max-width: none; max-height: 85dvh; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: 18px; box-shadow: 0 16px 64px #0004; font-size: 13px; line-height: 1.45; }
+.nc-panel[open] { display: flex; flex-direction: column; }
+.nc-panel::backdrop { background: rgb(6 5 16 / 55%); }
+.nc-header, .nc-summary, .nc-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nc-header { padding: 14px 16px 8px; }
+.nc-header h2 { font-size: 18px; font-weight: 650; margin: 0; }
+.nc-panel .nc-close { border-radius: 9px; width: 32px; height: 32px; font-size: 23px; color: var(--muted); }
+.nc-tools { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 14px; }
+.nc-tools button { padding: 6px 9px; font-size: 12px; border-radius: 9px; }
+.nc-panel button:hover, .nc-bell:hover { background: var(--card-2); }
+.nc-tools button[aria-pressed=true] { background: #6942df; color: white; }
+.nc-summary { color: var(--muted); padding: 12px 16px; font-size: 12px; }
+.nc-summary button { font-weight: 600; color: var(--text); }
+.nc-summary button:disabled { opacity: .45; cursor: default; }
+.nc-list { overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+.nc-panel .nc-item { display: grid; width: 100%; text-align: left; position: relative; padding: 13px 16px 13px 28px; gap: 4px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.nc-unread::before { content: ""; position: absolute; top: 19px; left: 12px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.nc-unread { background: color-mix(in srgb, var(--accent) 6%, transparent) !important; }
+.nc-heading time, .nc-detail { font-size: 11px; color: var(--muted); }
+.nc-heading time { flex: none; }
+.nc-heading strong { font-weight: 600; }
+.nc-empty, .nc-error { margin: 0; padding: 30px 16px; text-align: center; color: var(--muted); }
+.nc-error { cursor: pointer; color: var(--text); padding: 12px; }

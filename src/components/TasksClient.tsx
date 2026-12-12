@@ -32,7 +32,7 @@ import {
   STATUS_ORDER,
   todayStr,
 } from "@/lib/utils";
-import { Avatar, Button, Input, PriorityBadge, StatusBadge, EmptyState, Modal } from "./ui";
+import { Avatar, Button, Input, Select, PriorityBadge, StatusBadge, EmptyState, Modal } from "./ui";
 import { Combobox } from "./Combobox";
 import { acceptTaskAction } from "@/app/actions/tasks";
 import { formatDateTime } from "@/lib/utils";
@@ -82,6 +82,7 @@ export function TasksClient({
   exportState,
   initialAssignee,
   initialStatus,
+  initialTaskId,
 }: {
   tasks: TaskRow[];
   users: UserLite[];
@@ -89,6 +90,7 @@ export function TasksClient({
   me: { id: number; role: Role };
   exportState: ExportState;
   initialAssignee?: number;
+  initialTaskId?: number;
   initialStatus?: TaskStatus | "open" | "overdue";
 }) {
   const today = todayStr();
@@ -101,7 +103,10 @@ export function TasksClient({
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "deadline", dir: 1 });
-  const [modal, setModal] = useState<{ open: boolean; task: TaskRow | null }>({ open: false, task: null });
+  const [modal, setModal] = useState<{ open: boolean; task: TaskRow | null }>(() => {
+    const task = tasks.find((item) => item.id === initialTaskId) ?? null;
+    return { open: !!task, task };
+  });
   const router = useRouter();
   const [acceptPending, startAccept] = useTransition();
 
@@ -122,7 +127,7 @@ export function TasksClient({
       if (status === "open" && !OPEN_STATUSES.includes(t.status)) return false;
       else if (status === "overdue" && !isOverdue(t)) return false;
       else if (status === "accept" && !mustAccept(t)) return false;
-      else if (status !== "all" && status !== "open" && status !== "overdue" && t.status !== status) return false;
+      else if (status !== "all" && status !== "open" && status !== "overdue" && status !== "accept" && t.status !== status) return false;
       if (assignee !== "all" && t.assigneeId !== Number(assignee)) return false;
       if (author !== "all" && t.authorId !== Number(author)) return false;
       if (cp !== "all" && String(t.counterpartyId ?? "none") !== cp) return false;
@@ -214,7 +219,7 @@ export function TasksClient({
         </Button>
       </div>
 
-      <div className="grid min-w-0 grid-cols-1 gap-2 rounded-2xl border border-border bg-card p-2.5 min-[360px]:grid-cols-2 sm:grid-cols-4 sm:p-3 lg:grid-cols-8">
+      <div className="grid min-w-0 grid-cols-1 gap-2 rounded-2xl border border-border bg-card p-2.5 min-[360px]:grid-cols-2 sm:p-3 md:grid-cols-4 min-[1500px]:grid-cols-8">
         <Combobox
           aria-label="Статус"
           value={status}
@@ -234,7 +239,7 @@ export function TasksClient({
           onChange={setAssignee}
           placeholder="Все исполнители"
           options={[
-            { value: "all", label: "Все исполнители", hint: "без отбора" },
+            { value: "all", label: "Исполнители", hint: "все" },
             ...users.map((u) => ({ value: String(u.id), label: u.name, hint: u.position ?? undefined })),
           ]}
         />
@@ -254,7 +259,7 @@ export function TasksClient({
           onChange={setCp}
           placeholder="Все контрагенты"
           options={[
-            { value: "all", label: "Все контрагенты", hint: "без отбора" },
+            { value: "all", label: "Контрагенты", hint: "все" },
             { value: "none", label: "Без контрагента", hint: "внутренние задачи" },
             ...counterparties.map((c) => ({ value: String(c.id), label: c.name })),
           ]}
@@ -265,7 +270,7 @@ export function TasksClient({
           onChange={setPriority}
           placeholder="Любая срочность"
           options={[
-            { value: "all", label: "Любая срочность", hint: "без отбора" },
+            { value: "all", label: "Срочность", hint: "любая" },
             ...PRIORITY_ORDER.map((p) => ({ value: p, label: PRIORITY_LABELS[p] })),
           ]}
         />
@@ -288,7 +293,7 @@ export function TasksClient({
       ) : (
         <>
           {/* Desktop table */}
-          <div className="hidden overflow-hidden rounded-2xl border border-border bg-card md:block">
+          <div className="hidden overflow-hidden rounded-2xl border border-border bg-card xl:block">
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead className="border-b border-border bg-card2/60">
@@ -320,7 +325,7 @@ export function TasksClient({
                           <div className="flex items-center gap-2">
                             {overdue && <AlertTriangle size={14} className="shrink-0 text-red-500" />}
                             <div>
-                              <p className="font-medium leading-tight">{t.title}</p>
+                              <p className="min-w-0 font-medium leading-tight">{t.title}</p>
                               <p className="flex items-center gap-1.5 text-[11px] text-muted">
                                 #{t.id}
                                 {t.messagesCount > 0 && (
@@ -393,8 +398,28 @@ export function TasksClient({
             </div>
           </div>
 
+          <div className="flex items-center gap-2 xl:hidden">
+            <Select
+              aria-label="Сортировка задач"
+              value={sort.key}
+              onChange={(event) => toggleSort(event.target.value as SortKey)}
+              className="flex-1"
+            >
+              <option value="deadline">По сроку</option>
+              <option value="title">По названию</option>
+              <option value="assignee">По исполнителю</option>
+              <option value="author">По автору</option>
+              <option value="counterparty">По контрагенту</option>
+              <option value="hours">По часам</option>
+              <option value="status">По статусу</option>
+              <option value="priority">По срочности</option>
+            </Select>
+            <Button variant="secondary" onClick={() => toggleSort(sort.key)}>
+              <ArrowUpDown size={14} /> {sort.dir === 1 ? "По возрастанию" : "По убыванию"}
+            </Button>
+          </div>
           {/* Mobile cards */}
-          <div className="grid min-w-0 grid-cols-1 gap-2 md:hidden">
+          <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 xl:hidden">
             {list.items.map((t) => {
               const overdue = isOverdue(t);
               return (
@@ -402,12 +427,12 @@ export function TasksClient({
                   key={t.id}
                   onClick={() => setModal({ open: true, task: t })}
                   className={cn(
-                    "card-hover cursor-pointer rounded-2xl border bg-card p-3 text-left",
+                    "card-hover min-w-0 cursor-pointer rounded-2xl border bg-card p-3 text-left [overflow-wrap:anywhere]",
                     mustAccept(t) ? "border-red-500/50 bg-red-500/10 shadow-[0_0_0_1px_rgba(239,68,68,0.25)]" : "border-border",
                   )}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <p className="font-medium leading-tight">{t.title}</p>
+                    <p className="min-w-0 font-medium leading-tight">{t.title}</p>
                     <PriorityBadge priority={t.priority} />
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
@@ -461,7 +486,10 @@ export function TasksClient({
       {modal.open && (
         <TaskModal
           open={modal.open}
-          onClose={() => setModal({ open: false, task: null })}
+          onClose={() => {
+            setModal({ open: false, task: null });
+            if (initialTaskId) router.replace("/tasks", { scroll: false });
+          }}
           task={modal.task}
           users={users}
           counterparties={counterparties}

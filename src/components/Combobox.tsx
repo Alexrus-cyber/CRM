@@ -162,7 +162,9 @@ export function Combobox({
             }
           }}
           className={cn(
-            "w-full min-w-0 rounded-xl border border-border bg-card2 pr-12 text-text placeholder:text-muted/70 outline-none transition",
+            "w-full min-w-0 rounded-xl border border-border bg-card2 text-text placeholder:text-muted/70 outline-none transition",
+            clearable && value !== "" && !disabled ? "pr-12" : "pr-8",
+            !open && "text-ellipsis",
             "focus:border-accent focus:ring-2 focus:ring-[var(--ring)] disabled:opacity-60",
             size === "sm" ? "h-9 pl-2.5 text-xs" : "h-10 pl-3 text-sm",
             selected && !open && "text-text",

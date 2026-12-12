@@ -36,7 +36,7 @@ export function mountChatTab(root, ctx) {
     openDetails: new Set(),
     reasoningScroll: new Map(),
     chatScroll: { sticky: true, scrollTop: 0 },
-    sessionImagesExpanded: false,
+    sessionImagesExpanded: true,
     ragFolders: [],
     selectedRagId: 0,
     ragQuery: "",
@@ -256,7 +256,7 @@ export function mountChatTab(root, ctx) {
   const elMsgs = root.querySelector("#chat-messages");
   const elSessionImages = root.querySelector("#chat-session-images-bar");
   const elInput = root.querySelector("#chat-input");
-  const elComposer = root.querySelector("#chat-composer");
+
   const elChips = root.querySelector("#chat-att-chips");
   const elSend = root.querySelector("#chat-send-btn");
   const elStop = root.querySelector("#chat-stop-btn");
@@ -471,32 +471,18 @@ export function mountChatTab(root, ctx) {
     }
     elSessionImages.hidden = false;
     const allItems = [...draftImages, ...activeHistory, ...mutedHistory];
-    const stripSource = (draftImages.length || activeHistory.length) ? [...draftImages, ...activeHistory] : mutedHistory;
-
     elSessionImages.innerHTML = `
       <div class="session-images-head">
-        <div class="row" style="gap:6px;">
-          <span>🖼 <b>Картинки в диалоге:</b></span>
-          <span class="badge ${(activeHistory.length + draftImages.length) > 0 ? "badge-emerald" : ""}">В контексте: ${activeHistory.length}${draftImages.length ? ` + ${draftImages.length} к отправке` : ""}</span>
-          ${mutedHistory.length ? `<span class="badge">Скрыто: ${mutedHistory.length}</span>` : ""}
+        <div class="row" style="gap:6px; flex-wrap:wrap;">
+          ${st.sessionImagesExpanded ? "<b>Картинки в диалоге</b>" : ""}
+          <span class="badge ${activeHistory.length ? "badge-emerald" : ""}">Активных: ${activeHistory.length}</span>
+          <span class="badge">Скрытых: ${mutedHistory.length}</span>
+          ${st.sessionImagesExpanded && draftImages.length ? `<span class="badge">К отправке: ${draftImages.length}</span>` : ""}
         </div>
-        <button type="button" class="btn btn-xs btn-ghost" data-chat-si-toggle>
-          ${st.sessionImagesExpanded ? "Свернуть ▴" : `Все (${totalCount}) ▾`}
+        <button type="button" class="btn btn-xs btn-ghost" data-chat-si-toggle aria-expanded="${st.sessionImagesExpanded}">
+          ${st.sessionImagesExpanded ? "Свернуть ▴" : "Развернуть ▾"}
         </button>
       </div>
-      ${!st.sessionImagesExpanded && stripSource.length ? `
-        <div class="session-images-strip">
-          ${stripSource.map((it) => `
-            <div class="session-img-mini ${it.status === "draft" ? "is-draft" : (it.status === "evicted" ? "is-evicted" : "")}" data-chat-si-open="${esc(it.key)}" title="${esc(`${it.label} — ${it.source}`)}">
-              <img src="${esc(it.preview)}" alt="" />
-              <span class="session-img-mini-name">${esc(it.label)}</span>
-              <span class="session-img-badge ${it.status === "draft" ? "session-img-badge-draft" : (it.status === "active" ? "session-img-badge-active" : "session-img-badge-evicted")}">
-                ${it.status === "draft" ? "черновик" : (it.status === "active" ? "в контексте" : "скрыта")}
-              </span>
-            </div>
-          `).join("")}
-        </div>
-      ` : ""}
       ${st.sessionImagesExpanded ? `
         <div class="session-img-grid">
           ${allItems.map((it) => `
@@ -1276,7 +1262,7 @@ export function mountChatTab(root, ctx) {
   };
 
   async function addFiles(files) {
-    for (const f of files) {
+    for (const f of Array.from(files)) {
       try {
         const parsed = await readBrowserFileToAttachment(f);
         st.pendingFiles.push(parsed);
@@ -1298,16 +1284,7 @@ export function mountChatTab(root, ctx) {
       await addFiles(files);
     }
   };
-  elComposer.ondragover = (ev) => {
-    ev.preventDefault();
-    elComposer.classList.add("drag-over");
-  };
-  elComposer.ondragleave = () => elComposer.classList.remove("drag-over");
-  elComposer.ondrop = async (ev) => {
-    ev.preventDefault();
-    elComposer.classList.remove("drag-over");
-    if (ev.dataTransfer?.files?.length) await addFiles(ev.dataTransfer.files);
-  };
+
 
   elInput.onkeydown = (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) {
@@ -1336,5 +1313,5 @@ export function mountChatTab(root, ctx) {
   refreshRag();
   loadSavedAiSettings();
 
-  return { refresh: refreshAll };
+  return { refresh: refreshAll, addFiles };
 }

@@ -584,10 +584,10 @@ class HarnessServer:
                     if origin not in allowed_origins:
                         return False
                 hdr_tok = (self.headers.get("X-Harness-Token") or "").strip()
-                if hdr_tok and secrets.compare_digest(hdr_tok, server.app_token):
+                if hdr_tok and secrets.compare_digest(hdr_tok.encode(), server.app_token.encode()):
                     return True
                 q_tok = (self._query_params().get("ht") or [""])[0].strip()
-                if q_tok and secrets.compare_digest(q_tok, server.app_token):
+                if q_tok and secrets.compare_digest(q_tok.encode(), server.app_token.encode()):
                     return True
                 # Разрешаем referer с правильным ht в пути preview для вложенных ассетов (CSS/JS/images)
                 ref = (self.headers.get("Referer") or "").strip()
@@ -630,6 +630,11 @@ class HarnessServer:
                 path = parsed.path or "/"
 
                 try:
+                    if self.headers.get("Host", "").lower() not in {
+                        f"127.0.0.1:{server.port}", f"localhost:{server.port}",
+                    }:
+                        self._send_json(403, {"error": "Недопустимый адрес локального сервера"})
+                        return
                     if not path.startswith("/api/"):
                         self._serve_ui(path)
                         return
@@ -646,7 +651,7 @@ class HarnessServer:
                     tb = traceback.format_exc()
                     server._log_server_error(f"{self.command} {path}: {exc}\n{tb[-600:]}")
                     if not getattr(self, "_headers_sent", False):
-                        self._send_json(500, {"error": f"Внутренняя ошибка локального сервера: {exc}"})
+                        self._send_json(500, {"error": "Внутренняя ошибка локального сервера"})
                     else:
                         try:
                             err_frame = f"event: error\ndata: {json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
@@ -673,14 +678,20 @@ class HarnessServer:
                     self._send_json(404, {"error": "UI asset not found"})
                     return
                 raw = target.read_bytes()
-                if target.name == "index.html":
+                if target.name.lower() == "index.html":
+                    if not self._is_authorized_api():
+                        self._send_json(403, {"error": "Откройте приложение через лаунчер"})
+                        return
                     text = raw.decode("utf-8", "replace")
                     text = text.replace("{{HARNESS_TOKEN}}", server.app_token)
                     text = text.replace("{{APP_VERSION}}", APP_VERSION)
                     raw = text.encode("utf-8")
                 ext = target.suffix.lower()
                 mime = UI_MIME_MAP.get(ext) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                self._send_bytes(200, mime, raw)
+                self._send_bytes(200, mime, raw, {
+                    "Referrer-Policy": "no-referrer",
+                    "X-Frame-Options": "DENY",
+                })
 
         bind_port = self.port if self.port > 0 else 0
         self._httpd = ThreadingHTTPServer(("127.0.0.1", bind_port), RequestHandler)
@@ -1088,6 +1099,11 @@ class HarnessServer:
 
     def handle_api(self, handler: BaseHTTPRequestHandler, path: str, query: str) -> None:
         method = handler.command.upper()
+        # Never forward the local WebView credential to CRM or the agent.
+        query = urllib.parse.urlencode([
+            (key, value) for key, value in urllib.parse.parse_qsl(query, keep_blank_values=True)
+            if key != "ht"
+        ])
         full_rel = f"{path}?{query}" if query else path
 
         # ---- 1. Внутренние маршруты управления приложением /api/app/* ----
@@ -1299,7 +1315,7 @@ class HarnessServer:
         url = str(body.get("serverUrl") or self.settings.crm_url or "")
         ok, msg = crm_client.check_health(url)
         normalized = crm_client.normalize_server_url(url)
-        if ok and normalized:
+        if ok and normalized and not self.settings.crm_session_token:
             self.settings.crm_url = normalized
             self.save_settings()
         handler._send_json(200 if ok else 400, {"ok": ok, "message": msg, "serverUrl": normalized})  # type: ignore[attr-defined]
@@ -1320,6 +1336,7 @@ class HarnessServer:
             )
             return
 
+        self.settings.clear_crm_auth()
         self.settings.crm_url = crm_client.normalize_server_url(server_url)
         self.settings.crm_email = email
         self.settings.remember_key = remember

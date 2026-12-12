@@ -36,8 +36,6 @@ beforeAll(async () => {
 
 afterAll(() => {
   vi.unstubAllEnvs();
-  const sqlite = (globalThis as { __crmSqlite?: { close(): void } }).__crmSqlite;
-  sqlite?.close();
   rmSync(dir, { recursive: true, force: true });
 });
 

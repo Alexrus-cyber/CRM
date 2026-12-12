@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import { ThemeProvider } from "next-themes";
 import "./globals.css";
+import "../../launcher/ui/notification_center.css";
 
 export const dynamic = "force-dynamic";
 

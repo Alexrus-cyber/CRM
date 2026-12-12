@@ -80,8 +80,9 @@ def _protect_secret(value: str) -> str:
     clean = (value or "").strip()
     if not clean:
         return ""
-    dpapi = _dpapi_protect(clean)
-    return dpapi if dpapi else clean
+    if sys.platform.startswith("win"):
+        return _dpapi_protect(clean) or ""
+    return clean
 
 
 def _unprotect_secret(value: str) -> str:
@@ -150,6 +151,7 @@ class LaunchSettings:
     def clear_crm_auth(self) -> None:
         self.crm_session_token = ""
         self.crm_profile = {}
+        self.agent_values.get("operator", {}).pop("crm_token", None)
 
     # ---- значения полей -------------------------------------------------
     def values_for(self, spec: AgentSpec) -> Dict[str, Any]:
@@ -192,17 +194,19 @@ class LaunchSettings:
             agent_id: dict(fields) for agent_id, fields in self.agent_values.items()
         }
         safe_profile = dict(self.crm_profile) if isinstance(self.crm_profile, dict) else {}
-        if not self.remember_key:
-            for fields in safe_values.values():
-                fields.pop("crm_token", None)
-            if isinstance(safe_profile.get("operator"), dict):
-                op_copy = dict(safe_profile["operator"])
-                op_copy.pop("token", None)
-                safe_profile["operator"] = op_copy
-        elif sys.platform.startswith("win"):
-            op_fields = safe_values.get("operator")
-            if isinstance(op_fields, dict) and op_fields.get("crm_token"):
-                op_fields["crm_token"] = _protect_secret(str(op_fields["crm_token"]))
+        # Store the operator credential once, alongside the other protected keys.
+        safe_profile.pop("sessionToken", None)
+        if isinstance(safe_profile.get("operator"), dict):
+            operator = dict(safe_profile["operator"])
+            profile_token = operator.pop("token", None)
+            safe_profile["operator"] = operator
+            if profile_token and self.remember_key:
+                safe_values.setdefault("operator", {}).setdefault("crm_token", profile_token)
+        for fields in safe_values.values():
+            for key in ("crm_token", "api_key"):
+                secret = fields.pop(key, None)
+                if self.remember_key and secret:
+                    fields[key] = _protect_secret(str(secret))
 
         data: Dict[str, Any] = {
             "provider": self.provider,
@@ -259,8 +263,9 @@ class LaunchSettings:
             for agent_id, fields in values.items():
                 if isinstance(fields, dict):
                     copied = dict(fields)
-                    if "crm_token" in copied and str(copied["crm_token"]).startswith("dpapi:"):
-                        copied["crm_token"] = _unprotect_secret(str(copied["crm_token"]))
+                    for key in ("crm_token", "api_key"):
+                        if key in copied:
+                            copied[key] = _unprotect_secret(str(copied[key] or ""))
                     settings.agent_values[str(agent_id)] = copied
         return settings
 

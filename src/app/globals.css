@@ -121,9 +121,6 @@ input[type="date"]::-webkit-calendar-picker-indicator {
   cursor: pointer;
   opacity: 0.7;
 }
-.dark input[type="date"]::-webkit-calendar-picker-indicator {
-  filter: invert(1);
-}
 
 .recharts-default-tooltip {
   background: var(--card) !important;

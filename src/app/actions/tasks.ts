@@ -6,6 +6,7 @@ import {
   acceptTask,
   deleteTask,
   getTaskAccess,
+  getUser,
   insertTask,
   setTaskDeadlineAndTime,
   setTaskStatusRow,
@@ -13,7 +14,7 @@ import {
   updateTaskAsAssignee,
 } from "@/db/repo";
 import { getCurrentUser } from "@/lib/auth";
-import { canManageData, PRIORITY_ORDER, STATUS_ORDER } from "@/lib/utils";
+import { canManageData, STATUS_ORDER } from "@/lib/utils";
 import { publishLiveEvent } from "@/lib/events";
 import { normalizeTime } from "@/lib/taskTime";
 import { parseJsonBody, taskInputSchema } from "@/lib/validation";
@@ -60,6 +61,11 @@ export async function saveTaskAction(input: TaskInput): Promise<ActionResult> {
   const deadlineTime = data.deadlineTime ? normalizeTime(data.deadlineTime) : null;
   if (data.deadlineTime && !deadlineTime) return { ok: false, error: "Некорректное время (ЧЧ:ММ)" };
 
+  async function validAssignee() {
+    const user = await getUser(data.assigneeId);
+    return user && !user.isBot;
+  }
+
   if (data.id) {
     const existing = await getTaskAccess(data.id);
     if (!existing) return { ok: false, error: "Задача не найдена" };
@@ -78,6 +84,9 @@ export async function saveTaskAction(input: TaskInput): Promise<ActionResult> {
       ? ts.completedAt
       : existing.acceptedAt ?? (data.status !== "new" ? new Date().toISOString() : null);
     if (isOwner) {
+      if (existing.assigneeId !== data.assigneeId && !(await validAssignee())) {
+        return { ok: false, error: "Исполнитель недоступен" };
+      }
       await updateTask(data.id, {
         title,
         description: data.description?.trim() || null,
@@ -85,7 +94,7 @@ export async function saveTaskAction(input: TaskInput): Promise<ActionResult> {
         authorId: existing.authorId,
         counterpartyId: data.counterpartyId || null,
         deadline: data.deadline,
-        deadlineTime,
+        deadlineTime: data.deadlineTime === undefined ? existing.deadlineTime : deadlineTime,
         hours,
         status: data.status,
         priority: data.priority,
@@ -93,13 +102,16 @@ export async function saveTaskAction(input: TaskInput): Promise<ActionResult> {
         ...ts,
       });
     } else {
-      await updateTaskAsAssignee(data.id, {
+      const updated = await updateTaskAsAssignee(data.id, me.id, {
+        deadline: data.deadline,
+        deadlineTime: data.deadlineTime === undefined ? undefined : deadlineTime,
         status: data.status,
         hours,
         description: data.description?.trim() || null,
         acceptedAt,
         ...ts,
       });
+      if (!updated) return { ok: false, error: "Исполнитель изменился. Обновите страницу." };
     }
     revalidatePath("/", "layout");
     publishLiveEvent("tasks", me.id);
@@ -109,6 +121,7 @@ export async function saveTaskAction(input: TaskInput): Promise<ActionResult> {
   const ts = statusTimestamps(data.status, { completedAt: null, closedAt: null });
   const acceptedAt =
     data.status === "new" ? null : ts.completedAt ?? new Date().toISOString();
+  if (!(await validAssignee())) return { ok: false, error: "Исполнитель недоступен" };
   const id = await insertTask({
     title,
     description: data.description?.trim() || null,
@@ -155,15 +168,18 @@ export async function rescheduleTaskAction(
 ): Promise<ActionResult> {
   const me = await getCurrentUser();
   if (!me) return { ok: false, error: "Не авторизован" };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline)) return { ok: false, error: "Некорректная дата" };
-  const time = deadlineTime === undefined ? undefined : deadlineTime ? normalizeTime(deadlineTime) : null;
+  if (!taskInputSchema.shape.deadline.safeParse(deadline).success) return { ok: false, error: "Некорректная дата" };
+  if (deadlineTime != null && typeof deadlineTime !== "string") {
+    return { ok: false, error: "Некорректное время (ЧЧ:ММ)" };
+  }
+  const time = deadlineTime === undefined ? undefined : normalizeTime(deadlineTime);
   if (deadlineTime && time === null) return { ok: false, error: "Некорректное время (ЧЧ:ММ)" };
   const existing = await getTaskAccess(id);
   if (!existing) return { ok: false, error: "Задача не найдена" };
-  if (!canManageData(me.role) && existing.authorId !== me.id) {
-    return { ok: false, error: "Перенести срок может только автор или администратор" };
-  }
-  await setTaskDeadlineAndTime(id, deadline, time === undefined ? existing.deadlineTime : time);
+  const owner = canManageData(me.role) || existing.authorId === me.id;
+  if (!owner && existing.assigneeId !== me.id) return { ok: false, error: "Нет доступа к задаче" };
+  const updated = await setTaskDeadlineAndTime(id, deadline, time, owner ? undefined : me.id);
+  if (!updated) return { ok: false, error: "Задача или исполнитель изменились. Обновите страницу." };
   revalidatePath("/", "layout");
   publishLiveEvent("tasks", me.id);
   return { ok: true, id };

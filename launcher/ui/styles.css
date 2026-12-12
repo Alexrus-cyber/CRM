@@ -49,9 +49,10 @@ a { color: var(--accent-2); }
 .app-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 58px; padding: 8px 4px 12px; }
 .header-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .logo-box { display: flex; width: 38px; height: 38px; align-items: center; justify-content: center; flex: 0 0 38px; border: 1px solid rgba(124, 92, 255, .38); border-radius: 12px; background: linear-gradient(145deg, rgba(124,92,255,.25), rgba(124,92,255,.08)); color: var(--accent-2); font-size: 19px; }
+.header-title-wrap > div { min-width: 0; }
 .header-title { margin: 0; font-size: 16px; font-weight: 750; letter-spacing: -.02em; }
-.header-subtitle { max-width: 60vw; margin: 3px 0 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
-.header-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
+.header-subtitle { max-width: min(100%, 60vw); margin: 3px 0 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.header-actions { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
 .tabs-bar { display: flex; gap: 5px; margin-bottom: 12px; padding: 4px; overflow-x: auto; border: 1px solid var(--border); border-radius: 13px; background: var(--card); }
 .tab-btn { flex: 0 0 auto; padding: 8px 12px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; font-weight: 600; white-space: nowrap; transition: .15s ease; }
 .tab-btn:hover { color: var(--text); background: rgba(148,163,184,.08); }
@@ -184,13 +185,18 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
 .msg-img-caption { margin-top: 3px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; font-size: 9px; }
 .session-images-bar { padding: 8px; border: 1px solid var(--border); border-radius: 11px; background: var(--card-2); }
 .session-images-head { display: flex; justify-content: space-between; gap: 6px; color: var(--muted); font-size: 10px; }
-.session-images-strip { display: flex; gap: 6px; overflow-x: auto; padding-top: 7px; }
-.session-img-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 7px; }
+body.file-drop-active::after {
+  content: "Отпустите файлы, чтобы прикрепить к сообщению";
+  pointer-events: none; position: fixed; inset: 12px; z-index: 9999;
+  display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 16px;
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  color: var(--text); font-size: 18px; font-weight: 600;
+}
+.session-img-grid { max-height: min(34vh, 360px); overflow-y: auto; margin-top: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 7px; }
 .session-img-card { min-width: 0; padding: 5px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); }
 .session-img-card.is-evicted { opacity: .76; }
 .session-img-card-preview { width: 100%; height: 82px; border-radius: 7px; object-fit: cover; background: #0d0d14; cursor: zoom-in; }
-.session-img-mini { width: 42px; height: 42px; flex: 0 0 auto; border-radius: 7px; object-fit: cover; }
-.session-img-mini-name { max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; }
+
 .session-img-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9px; font-weight: 600; }
 .session-img-badge-active { background: rgba(16,185,129,.18); color: #34d399; }
 .session-img-badge-draft { background: rgba(124,92,255,.2); color: var(--accent-2); }
@@ -214,10 +220,12 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
 .modal-title { margin: 0 0 8px; font-size: 15px; font-weight: 700; }
 .modal-body { margin-bottom: 14px; color: var(--muted); font-size: 12px; line-height: 1.5; word-break: break-word; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
-.img-modal-card { width: auto; max-width: 92vw; min-width: 320px; }
+.img-modal-card { width: auto; max-width: 92vw; min-width: min(320px, 92vw); }
 .img-modal-stage { display: block; max-width: 86vw; max-height: 70vh; margin: 8px auto; border: 1px solid var(--border); border-radius: 10px; background: #09090f; object-fit: contain; }
-.toast-container { position: fixed; right: 16px; bottom: 16px; z-index: 9999; display: flex; max-width: 380px; flex-direction: column; gap: 8px; }
-.toast { padding: 10px 13px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 12px; background: var(--card); box-shadow: 0 12px 30px rgba(0,0,0,.35); font-size: 11px; }
+.toast-container { position: fixed; right: 16px; bottom: 16px; z-index: 9999; display: flex; max-width: min(380px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; flex-direction: column; gap: 8px; }
+.task-toast { cursor: pointer; text-align: left; color: var(--text); }
+.task-toast:hover { background: var(--card-2); }
+.toast { flex-shrink: 0; overflow-wrap: anywhere; padding: 10px 13px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 12px; background: var(--card); box-shadow: 0 12px 30px rgba(0,0,0,.35); font-size: 11px; }
 .toast.toast-error { border-left-color: var(--red); }
 .toast.toast-ok { border-left-color: var(--emerald); }
 .tree-canvas-wrap { overflow: auto; padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--card-2); }
@@ -225,11 +233,11 @@ html:not(.dark) .log-console { background: #f2f3f8; color: #303043; }
 .ctx-menu-kbd { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font: 9px ui-monospace, monospace; }
 
 @media (max-width: 960px) {
-  .split-layout { grid-template-columns: 1fr; }
-  .sidebar-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+  .split-layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); }
 }
 @media (max-width: 900px) {
-  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: minmax(0, 1fr); }
   .header-subtitle { max-width: 75vw; }
 }
 @media (max-width: 680px) {

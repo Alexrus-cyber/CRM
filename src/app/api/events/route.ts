@@ -1,4 +1,5 @@
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentSessionToken } from "@/lib/auth";
+import { findSessionUser } from "@/db/repos/users";
 import { subscribeLiveEvents } from "@/lib/events";
 
 /**
@@ -15,34 +16,35 @@ export const runtime = "nodejs";
 const HEARTBEAT_MS = 25000;
 
 export async function GET(req: Request) {
-  const user = await getCurrentUser();
-  if (!user) {
+  const token = await getCurrentSessionToken();
+  const user = token ? (await findSessionUser(token))?.user : null;
+  if (!user || !token) {
     return Response.json({ error: "Требуется авторизация" }, { status: 401 });
   }
 
   const encoder = new TextEncoder();
-  let unsubscribe: (() => void) | null = null;
-  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let stop: () => void = () => {};
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let unsubscribe: (() => void) | undefined;
       const send = (chunk: string) => {
         if (closed) return;
         try {
           controller.enqueue(encoder.encode(chunk));
         } catch {
-          closed = true;
+          stop();
         }
       };
 
-      const stop = () => {
+      stop = () => {
         if (closed) return;
         closed = true;
         if (heartbeat) clearInterval(heartbeat);
-        heartbeat = null;
+        req.signal.removeEventListener("abort", stop);
         unsubscribe?.();
-        unsubscribe = null;
         try {
           controller.close();
         } catch {
@@ -71,15 +73,21 @@ export async function GET(req: Request) {
       });
 
       // Комментарии-«пинги» не дают прокси и балансировщикам закрыть простой поток.
-      heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
+      heartbeat = setInterval(async () => {
+        try {
+          const session = await findSessionUser(token);
+          if (session?.user.id !== user.id) return stop();
+          send(": ping\n\n");
+        } catch {
+          stop();
+        }
+      }, HEARTBEAT_MS);
 
-      req.signal.addEventListener("abort", stop);
+      if (req.signal.aborted) stop();
+      else req.signal.addEventListener("abort", stop);
     },
     cancel() {
-      if (heartbeat) clearInterval(heartbeat);
-      heartbeat = null;
-      unsubscribe?.();
-      unsubscribe = null;
+      stop();
     },
   });
 

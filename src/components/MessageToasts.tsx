@@ -1,10 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MessageSquare, X } from "lucide-react";
+import { ClipboardList, MessageSquare, X } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 import { subscribeAppEvents } from "@/lib/clientEvents";
 import { cn } from "@/lib/utils";
+import { taskNotificationText, watchTaskAssignments } from "../../launcher/ui/task_notifications.js";
 
 /**
  * Всплывающие уведомления о новых сообщениях (правый нижний угол).
@@ -18,7 +19,7 @@ import { cn } from "@/lib/utils";
  * показываются: он и так видит новые сообщения.
  */
 
-type Toast = {
+type ChatToast = {
   messageId: number;
   senderId: number;
   senderName: string;
@@ -26,6 +27,14 @@ type Toast = {
   recipientId: number | null;
   roomId?: number | null;
   roomName?: string | null;
+  preview: string;
+};
+
+type Toast = ChatToast | {
+  messageId: string;
+  taskId: number;
+  senderName: string;
+  senderColor: string;
   preview: string;
 };
 
@@ -46,15 +55,15 @@ export function MessageToasts({ userId }: { userId: number }) {
   const router = useRouter();
   const pathname = usePathname();
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const seen = useRef(new Set<number>());
-  const timers = useRef(new Map<number, number>());
+  const seen = useRef(new Set<number | string>());
+  const timers = useRef(new Map<number | string, number>());
   const pathRef = useRef(pathname);
 
   useEffect(() => {
     pathRef.current = pathname;
   }, [pathname]);
 
-  const dismiss = useCallback((messageId: number) => {
+  const dismiss = useCallback((messageId: number | string) => {
     setToasts((prev) => prev.filter((t) => t.messageId !== messageId));
     const timer = timers.current.get(messageId);
     if (timer) {
@@ -67,8 +76,9 @@ export function MessageToasts({ userId }: { userId: number }) {
     (toast: Toast) => {
       if (seen.current.has(toast.messageId)) return;
       seen.current.add(toast.messageId);
+      if (seen.current.size > 500) seen.current.delete(seen.current.values().next().value!);
       // В самом чате на видимой вкладке сообщение и так на экране.
-      if (pathRef.current === "/team" && document.visibilityState === "visible") return;
+      if (!("taskId" in toast) && pathRef.current === "/team" && document.visibilityState === "visible") return;
       setToasts((prev) => [...prev.slice(Math.max(prev.length - MAX_TOASTS + 1, 0)), toast]);
       const timer = window.setTimeout(() => dismiss(toast.messageId), TTL_MS);
       timers.current.set(toast.messageId, timer);
@@ -77,6 +87,26 @@ export function MessageToasts({ userId }: { userId: number }) {
   );
 
   useEffect(() => {
+    const stopAssignments = watchTaskAssignments({
+      userId,
+      server: location.origin,
+      canDisplay: () => !document.hidden,
+      load: async () => {
+        const response = await fetch("/api/tasks/notifications", { cache: "no-store" });
+        if (!response.ok) throw new Error("Не удалось загрузить назначения");
+        return response.json();
+      },
+      subscribe: (refresh) => subscribeAppEvents({
+        onUpdate: (raw) => { if (JSON.parse(raw).scope === "tasks") refresh(); },
+      }),
+      notify: (task) => show({
+        taskId: task.id,
+        messageId: task.key,
+        senderName: "Вам назначена задача",
+        senderColor: "var(--accent)",
+        preview: taskNotificationText(task),
+      }),
+    });
     let disposed = false;
     const pendingTimers = timers.current;
     let lastId = 0;
@@ -101,7 +131,7 @@ export function MessageToasts({ userId }: { userId: number }) {
         try {
           const data = JSON.parse(raw) as {
             scope?: string;
-            chat?: Toast & { at?: number };
+            chat?: ChatToast & { at?: number };
           };
           if (data.scope !== "chat" || !data.chat) return;
           const chat = data.chat;
@@ -173,6 +203,7 @@ export function MessageToasts({ userId }: { userId: number }) {
 
     return () => {
       disposed = true;
+      stopAssignments();
       document.removeEventListener("visibilitychange", onVisible);
       unsubscribe();
       if (interval !== null) window.clearInterval(interval);
@@ -198,7 +229,9 @@ export function MessageToasts({ userId }: { userId: number }) {
             type="button"
             onClick={() => {
               dismiss(toast.messageId);
-              if (toast.roomId && toast.roomId > 0) {
+              if ("taskId" in toast) {
+                router.push(`/tasks?task=${toast.taskId}`);
+              } else if (toast.roomId && toast.roomId > 0) {
                 router.push(`/team?room=${toast.roomId}`);
               } else {
                 const peer = toast.recipientId === null ? 0 : toast.senderId;
@@ -211,17 +244,17 @@ export function MessageToasts({ userId }: { userId: number }) {
               className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
               style={{ backgroundColor: toast.senderColor }}
             >
-              {initials(toast.senderName) || <MessageSquare size={14} />}
+              {"taskId" in toast ? <ClipboardList size={16} /> : initials(toast.senderName) || <MessageSquare size={14} />}
             </span>
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-1.5">
                 <span className="truncate text-[13px] font-semibold">{toast.senderName}</span>
                 <span className="shrink-0 rounded-md bg-accent/15 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-accent2">
-                  {toast.roomId ? toast.roomName || "группа" : toast.recipientId === null ? "общий чат" : "личное"}
+                  {"taskId" in toast ? `#${toast.taskId}` : toast.roomId ? toast.roomName || "группа" : toast.recipientId === null ? "общий чат" : "личное"}
                 </span>
               </span>
-              <span className="mt-0.5 line-clamp-2 block text-[12px] leading-snug text-muted">{toast.preview}</span>
-              <span className="mt-1 block text-[10px] font-medium text-accent2">Открыть чат →</span>
+              <span className="mt-0.5 line-clamp-2 block text-[12px] leading-snug text-muted [overflow-wrap:anywhere]">{toast.preview}</span>
+              <span className="mt-1 block text-[10px] font-medium text-accent2">Открыть {"taskId" in toast ? "задачу" : "чат"} →</span>
             </span>
           </button>
           <button

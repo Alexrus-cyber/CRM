@@ -173,12 +173,19 @@ export function addDays(s: string, days: number): string {
 export function addBusinessDays(s: string, days: number): string {
   let d = new Date(s + "T00:00:00Z");
   let left = Math.max(0, Math.ceil(days));
+  // Skip full weeks, leaving the last working day for weekend starts.
+  if (left > 5) {
+    const weeks = Math.floor((left - 1) / 5);
+    d.setUTCDate(d.getUTCDate() + weeks * 7);
+    if (!Number.isFinite(d.getTime()) || d.getUTCFullYear() > 9999) return "";
+    left -= weeks * 5;
+  }
   while (left > 0) {
     d = new Date(d.getTime() + 86400000);
     const wd = d.getUTCDay();
     if (wd !== 0 && wd !== 6) left--;
   }
-  return d.toISOString().slice(0, 10);
+  return d.getUTCFullYear() > 9999 ? "" : d.toISOString().slice(0, 10);
 }
 
 export function pluralRu(n: number, one: string, few: string, many: string) {
