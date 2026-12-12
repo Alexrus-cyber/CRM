@@ -1,3 +1,5 @@
+import { mountNotificationCenter } from "/notification_center.js";
+import { watchTaskAssignments, taskNotificationText } from "/task_notifications.js";
 import { mountChatTab } from "/tab_chat.js";
 import { mountTeamTab } from "/tab_team.js";
 import { mountAgentTab } from "/tab_agent.js";
@@ -724,6 +726,7 @@ const appState = {
   activeTab: "chat",
   eventsSource: null,
   messageNotificationCleanup: null,
+  notificationCenterCleanup: null,
   messageNotificationTimer: null,
   messageNotificationsUnsupported: false,
   switchTab: null,
@@ -734,6 +737,33 @@ const appState = {
   listeners: new Set(),
   tabsApi: {},
 };
+
+// Handle file drops across the window. The RAG zones have their own upload flow.
+function dropHandler(event) {
+  if (event.target.closest?.(".rag-drop-zone") || document.querySelector("dialog[open], .modal-backdrop")) return;
+  const panel = document.getElementById("panel-" + appState.activeTab);
+  if (!panel || panel.hidden || panel.querySelector("#ag-panel-chat[hidden]")) return;
+  return appState.tabsApi[appState.activeTab]?.addFiles;
+}
+
+document.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  const handler = dropHandler(event);
+  document.body.classList.toggle("file-drop-active", Boolean(handler));
+  if (event.defaultPrevented) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = handler ? "copy" : "none";
+});
+document.addEventListener("dragleave", (event) => {
+  if (!event.relatedTarget) document.body.classList.remove("file-drop-active");
+});
+document.addEventListener("drop", (event) => {
+  document.body.classList.remove("file-drop-active");
+  if (event.defaultPrevented || !event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  const files = Array.from(event.dataTransfer.files);
+  if (files.length) dropHandler(event)?.(files);
+});
 
 export function subscribeAppEvents(fn) {
   appState.listeners.add(fn);
@@ -773,9 +803,8 @@ export async function openExternalUrl(url) {
     });
     if (res?.ok) return true;
   } catch {
-    /* fallback на window.open */
+    showToast("Не удалось открыть ссылку", "error");
   }
-  window.open(url, "_blank", "noopener,noreferrer");
   return false;
 }
 
@@ -1076,6 +1105,13 @@ function applyTheme(theme) {
 }
 
 function renderLogin(state) {
+  appState.notificationCenterCleanup?.();
+  appState.notificationCenterCleanup = null;
+  appState.messageNotificationCleanup?.();
+  appState.messageNotificationCleanup = null;
+  clearInterval(appState.messageNotificationTimer);
+  appState.messageNotificationTimer = null;
+  document.getElementById("toast-container")?.replaceChildren();
   if (appState.autoPollTimer) { clearInterval(appState.autoPollTimer); appState.autoPollTimer = null; }
   if (appState.reconnectTimer) { clearTimeout(appState.reconnectTimer); appState.reconnectTimer = null; }
   if (appState.focusHandler) { window.removeEventListener("focus", appState.focusHandler); appState.focusHandler = null; }
@@ -1213,13 +1249,20 @@ function openTeamConversationFromNotification(chat) {
   });
 }
 
+function openTaskInCrm(taskId) {
+  const url = new URL("/tasks", appState.boot.crmUrl);
+  url.searchParams.set("task", String(taskId));
+  void openExternalUrl(url.href);
+}
+
 function showBrowserMessageNotification(chat, title, body) {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
   try {
-    const notification = new Notification(title, { body, tag: `crm-chat-${chat.messageId}` });
+    const notification = new Notification(title, { body, tag: chat.taskId ? `crm-task-${chat.taskId}` : `crm-chat-${chat.messageId}` });
     notification.onclick = () => {
       try { notification.close(); } catch {}
-      openTeamConversationFromNotification(chat);
+      if (chat.taskId) openTaskInCrm(chat.taskId);
+      else openTeamConversationFromNotification(chat);
     };
     setTimeout(() => { try { notification.close(); } catch {} }, 9000);
     return true;
@@ -1252,7 +1295,18 @@ function showDesktopMessageNotification(chat) {
     return;
   }
   if (hidden && showBrowserMessageNotification(chat, title, body)) return;
-  if (!hidden && !inTeamTab) {
+  if (!hidden && chat.taskId) {
+    const button = document.createElement("button");
+    button.className = "toast task-toast";
+    button.type = "button";
+    button.textContent = `${title} · ${body}`;
+    button.onclick = () => {
+      openTaskInCrm(chat.taskId);
+      button.remove();
+    };
+    document.getElementById("toast-container")?.appendChild(button);
+    setTimeout(() => button.remove(), 12000);
+  } else if (!hidden && !inTeamTab) {
     showToast(`${title}: ${body}`, "info");
   }
 }
@@ -1290,7 +1344,30 @@ function startDesktopMessageNotifications() {
     if (!baselineReady) queued.push(event.chat);
     else display(event.chat);
   });
-  appState.messageNotificationCleanup = unsubscribe;
+  const stopAssignments = watchTaskAssignments({
+    userId,
+    server: appState.boot.crmUrl,
+    canDisplay: () => {
+      if (!document.hidden && document.hasFocus()) return true;
+      if (appState.boot?.nativeNotificationsAvailable) {
+        return Boolean(appState.boot.harnessState?.desktopNotificationsEnabled);
+      }
+      return typeof Notification !== "undefined" && Notification.permission === "granted";
+    },
+    load: () => apiJson("/api/tasks/notifications"),
+    subscribe: (refresh) => subscribeAppEvents((event) => {
+      if (event?.scope === "tasks") refresh();
+    }),
+    notify: (task) => showDesktopMessageNotification({
+      taskId: task.id,
+      senderName: `Вам назначена задача #${task.id}`,
+      preview: taskNotificationText(task),
+    }),
+  });
+  appState.messageNotificationCleanup = () => {
+    unsubscribe();
+    stopAssignments();
+  };
   const baseline = async () => {
     try {
       const data = await apiJson("/api/chat/notifications?after=0");
@@ -1357,6 +1434,8 @@ function startEventsStream() {
 }
 
 function renderMain(state) {
+  appState.notificationCenterCleanup?.();
+  appState.notificationCenterCleanup = null;
   applyTheme(state.theme);
   const profile = state.profile || {};
   const user = profile.user || {};
@@ -1388,15 +1467,15 @@ function renderMain(state) {
           <div>
             <h1 class="header-title">CRM · Команда и ИИ</h1>
             <p class="header-subtitle">
-              Независимое приложение · БД сайта: <span class="mono">${esc(state.crmUrl)}</span> ·
+              <span class="mono">${esc(state.crmUrl)}</span> ·
               <b>${esc(user.name || "")}</b> (${esc(user.roleLabel || user.role || "")})
             </p>
           </div>
         </div>
         <div class="header-actions">
-          <span class="badge badge-amber">🧪 Тестовый harness</span>
           ${agentAllowed ? `<span id="hdr-agent-badge" class="badge"><span class="dot ${state.agentHealth?.available ? "dot-green" : "dot-gray"}"></span> Агент</span>` : ""}
           ${operatorAllowed ? `<span id="hdr-op-badge" class="badge"><span class="dot ${state.operatorRunning ? "dot-green" : "dot-gray"}"></span> Оператор</span>` : ""}
+          <div id="notification-center"></div>
           <button type="button" id="btn-refresh-profile" class="btn btn-sm" title="Обновить профиль и лимиты с сервера CRM">↻ Синхронизировать</button>
           <button type="button" id="btn-toggle-theme" class="btn btn-sm" title="Переключить тему">${state.theme === "light" ? "🌙" : "☀️"}</button>
           <button type="button" id="btn-logout" class="btn btn-sm btn-danger">Выйти</button>
@@ -1517,6 +1596,18 @@ function renderMain(state) {
   appState.tabsApi.limits = mountLimitsTab(document.getElementById("panel-limits"), ctx);
 
   startDesktopMessageNotifications();
+  appState.notificationCenterCleanup = mountNotificationCenter({
+    hosts: [document.getElementById("notification-center")],
+    userId: Number(user.id),
+    request: apiJson,
+    subscribe: (refresh) => subscribeAppEvents((event) => {
+      if (event?.scope === "tasks" || event?.scope === "chat") refresh();
+    }),
+    navigate: (item) => {
+      if (item.taskId) openTaskInCrm(item.taskId);
+      else openTeamConversationFromNotification(item);
+    },
+  });
   startEventsStream();
 
   // Автообновление контента при возврате фокуса, смене видимости и мягком фоновом тике

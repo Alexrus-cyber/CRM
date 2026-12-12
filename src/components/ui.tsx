@@ -129,7 +129,7 @@ export function StatusBadge({ status }: { status: TaskStatus }) {
 
 export function PriorityBadge({ priority }: { priority: TaskPriority }) {
   return (
-    <Badge className={PRIORITY_BADGE[priority]}>
+    <Badge className={cn("shrink-0 whitespace-nowrap", PRIORITY_BADGE[priority])}>
       {priority === "critical" && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" />}
       {PRIORITY_LABELS[priority]}
     </Badge>
@@ -204,18 +204,18 @@ export function Modal({
       <div
         onMouseDown={(e) => e.stopPropagation()}
         className={cn(
-          "animate-in max-h-[92vh] w-full overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl",
+          "animate-in flex max-h-[92dvh] w-full min-w-0 flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl",
           wide ? "sm:max-w-3xl" : "sm:max-w-xl",
         )}
       >
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <h2 className="text-base font-semibold">{title}</h2>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5 sm:py-4">
+          <h2 className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{title}</h2>
           <button onClick={onClose} className="rounded-lg p-1.5 text-muted hover:bg-card2 hover:text-text" aria-label="Закрыть">
             <X size={18} />
           </button>
         </div>
-        <div className="max-h-[calc(92vh-130px)] overflow-y-auto overflow-x-hidden px-4 py-4 sm:px-5">{children}</div>
-        {footer && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">{footer}</div>}
+        <div className="min-h-0 overflow-y-auto overflow-x-hidden px-4 py-4 sm:px-5">{children}</div>
+        {footer && <div className="flex max-h-[40dvh] shrink-0 flex-wrap items-center justify-end gap-2 overflow-y-auto border-t border-border px-3 py-3 sm:px-5">{footer}</div>}
       </div>
     </div>
   );

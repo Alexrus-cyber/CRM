@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
+import { closeTestSqlite } from "./sqliteCleanup";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import writeXlsxFile, { type SheetData } from "write-excel-file/node";
@@ -42,6 +43,7 @@ const tempDirs: string[] = [];
 afterEach(() => {
   resetAllRateLimitsForTests();
   delete process.env.CRM_STORAGE_DIR;
+  closeTestSqlite();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });

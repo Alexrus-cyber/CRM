@@ -120,6 +120,8 @@ export const tasks = pgTable(
     deadline: date("deadline", { mode: "string" }).notNull(),
     /** Time slot of the task (HH:MM). Null means "no exact time". */
     deadlineTime: text("deadline_time"),
+    assignmentKey: text("assignment_key"),
+    assignedAt: timestamp("assigned_at", { withTimezone: true }),
     /** When the assignee accepted the task ("взял в работу"). */
     acceptedAt: timestamp("accepted_at", { withTimezone: true }),
     hours: real("hours").notNull().default(0),
@@ -175,6 +177,17 @@ export const chatRoomMembers = pgTable(
     uniqueIndex("chat_room_members_room_user_uq").on(t.roomId, t.userId),
     index("chat_room_members_user_idx").on(t.userId),
   ],
+);
+
+export const notificationReads = pgTable(
+  "notification_reads",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    eventKey: text("event_key").notNull(),
+    readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("notification_reads_user_event_uq").on(t.userId, t.eventKey)],
 );
 
 export const chatRoomReads = pgTable(

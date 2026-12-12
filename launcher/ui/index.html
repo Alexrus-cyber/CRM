@@ -6,6 +6,7 @@
   <meta name="crm-harness-token" content="{{HARNESS_TOKEN}}" />
   <title>Nova CRM — ИИ Harness</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/notification_center.css" />
 </head>
 <body>
   <div id="app-root">
@@ -16,7 +17,7 @@
       </div>
     </div>
   </div>
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
   <div id="modal-container"></div>
   <script type="module" src="/app.js"></script>
 </body>

@@ -52,7 +52,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (check.error) return Response.json({ error: check.error }, { status: check.status });
 
   const body = (await req.json().catch(() => null)) as { content?: string } | null;
-  const content = (body?.content ?? "").trim();
+  const content = typeof body?.content === "string" ? body.content.trim() : "";
   if (!content) return Response.json({ error: "Пустое сообщение" }, { status: 400 });
   if (content.length > MAX_TEXT) return Response.json({ error: "Слишком длинное сообщение" }, { status: 400 });
 

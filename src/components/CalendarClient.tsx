@@ -106,6 +106,7 @@ export function CalendarClient({
     start(async () => {
       const res = await rescheduleTaskAction(t.id, day);
       if (!res.ok) alert(res.error);
+      else setSelected(day);
       router.refresh();
     });
   };
@@ -117,10 +118,10 @@ export function CalendarClient({
     <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
       <div className="rounded-2xl border border-border bg-card p-3 sm:p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
-            <button onClick={() => setCursor(addMonths(cursor, -1))} className="rounded-lg p-2 text-muted hover:bg-card2 hover:text-text"><ChevronLeft size={18} /></button>
-            <h2 className="min-w-[160px] text-center text-base font-semibold capitalize">{format(cursor, "LLLL yyyy", { locale: ru })}</h2>
-            <button onClick={() => setCursor(addMonths(cursor, 1))} className="rounded-lg p-2 text-muted hover:bg-card2 hover:text-text"><ChevronRight size={18} /></button>
+          <div className="flex w-full min-w-0 items-center justify-between gap-0.5 sm:w-auto sm:gap-1">
+            <button aria-label="Предыдущий месяц" onClick={() => setCursor(addMonths(cursor, -1))} className="rounded-lg p-2 text-muted hover:bg-card2 hover:text-text"><ChevronLeft size={18} /></button>
+            <h2 className="min-w-0 text-center text-sm font-semibold capitalize sm:min-w-[160px] sm:text-base">{format(cursor, "LLLL yyyy", { locale: ru })}</h2>
+            <button aria-label="Следующий месяц" onClick={() => setCursor(addMonths(cursor, 1))} className="rounded-lg p-2 text-muted hover:bg-card2 hover:text-text"><ChevronRight size={18} /></button>
             <Button variant="ghost" size="sm" onClick={() => { const [y, m] = today.split("-").map(Number); setCursor(new Date(y, m - 1, 1)); setSelected(today); }}>Сегодня</Button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -174,7 +175,7 @@ export function CalendarClient({
                 onDragLeave={() => dragOver === key && setDragOver(null)}
                 onDrop={() => drop(key)}
                 className={cn(
-                  "group relative flex min-h-[86px] cursor-pointer flex-col rounded-xl border p-1.5 text-left transition sm:min-h-[104px]",
+                  "group relative flex min-h-14 min-w-0 cursor-pointer flex-col rounded-lg border p-0.5 text-left transition sm:min-h-[104px] sm:rounded-xl sm:p-1.5",
                   inMonth ? "bg-card2/40" : "bg-transparent opacity-50",
                   isSel ? "border-accent ring-1 ring-accent/40" : "border-border/60 hover:border-accent/40",
                   dragOver === key && "border-accent bg-accent/10",
@@ -183,13 +184,16 @@ export function CalendarClient({
                 <div className="flex items-center justify-between">
                   <span className={cn("flex h-6 w-6 items-center justify-center rounded-full text-xs font-medium", isToday && "bg-gradient-to-br from-[#7c5cff] to-[#a78bfa] text-white", !isToday && weekend && "text-muted")}>{format(day, "d")}</span>
                   {hasOverdue && <span className="h-1.5 w-1.5 rounded-full bg-red-500" title="Есть просроченные" />}
-                  <button onClick={(e) => { e.stopPropagation(); setModal({ open: true, task: null, deadline: key, time: defaultTimeFor(key) }); }} className="hidden rounded-md p-0.5 text-muted hover:bg-card hover:text-text group-hover:block" title="Создать задачу"><Plus size={12} /></button>
+                  <button onClick={(e) => { e.stopPropagation(); setModal({ open: true, task: null, deadline: key, time: defaultTimeFor(key) }); }} className="hidden rounded-md p-0.5 text-muted hover:bg-card hover:text-text sm:group-hover:block" title="Создать задачу"><Plus size={12} /></button>
                 </div>
-                <div className="mt-1 flex flex-1 flex-col gap-0.5 overflow-hidden">
+                {list.length > 0 && (
+                  <span className="mt-0.5 self-center text-[11px] font-semibold text-accent2 sm:hidden" aria-label={`Задач: ${list.length}`}>{list.length}</span>
+                )}
+                <div className="mt-1 hidden flex-1 flex-col gap-0.5 overflow-hidden sm:flex">
                   {list.slice(0, 3).map((t) => (
                     <button
                       key={t.id}
-                      draggable={canManage(t)}
+                      draggable={canManage(t) || t.assigneeId === me.id}
                       onDragStart={() => setDragId(t.id)}
                       onDragEnd={() => { setDragId(null); setDragOver(null); }}
                       onClick={(e) => { e.stopPropagation(); setModal({ open: true, task: t }); }}
@@ -216,11 +220,11 @@ export function CalendarClient({
           {STATUS_ORDER.map((s) => (
             <span key={s} className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full" style={{ background: STATUS_COLORS[s] }} />{STATUS_LABELS[s]}</span>
           ))}
-          <span className="ml-auto flex items-center gap-1"><GripVertical size={12} /> перетащите задачу на другой день (время сохраняется) · двойной клик — новая задача</span>
+          <span className="ml-auto hidden items-center gap-1 sm:flex"><GripVertical size={12} /> перетащите задачу на другой день (время сохраняется) · двойной клик — новая задача</span>
         </div>
       </div>
 
-      <aside className="space-y-3">
+      <aside className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
         <div className="rounded-2xl border border-border bg-card p-4">
           <div className="flex items-center justify-between">
             <div>

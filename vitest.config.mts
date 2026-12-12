@@ -13,6 +13,9 @@ export default defineConfig({
         test: {
           name: "node",
           environment: "node",
+          setupFiles: ["./tests/sqliteCleanup.ts"],
+          // Close SQLite before the suites remove their temporary directories on Windows.
+          sequence: { hooks: "list" },
           include: ["tests/**/*.test.ts"],
           globals: true,
         },

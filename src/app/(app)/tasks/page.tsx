@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 export default async function TasksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ assignee?: string; status?: string }>;
+  searchParams: Promise<{ assignee?: string; status?: string; task?: string }>;
 }) {
   const user = await requireUser();
   const sp = await searchParams;
@@ -38,6 +38,8 @@ export default async function TasksPage({
         }
       />
       <TasksClient
+        key={sp.task ?? "list"}
+        initialTaskId={Number(sp.task)}
         tasks={tasks}
         users={users}
         counterparties={counterparties.map((c) => ({ id: c.id, name: c.name }))}

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { nowIso, q, q1, toIso, toNum, toYmd } from "../dialect";
 import type { TaskPriority, TaskStatus } from "../schema";
@@ -297,13 +298,26 @@ export async function getTaskAccess(id: number): Promise<TaskAccessRow | null> {
   };
 }
 
+export async function listTaskAssignments(userId: number) {
+  const rows = await q(sql`select id, assignment_key, title, deadline, deadline_time
+    from tasks where assignee_id = ${userId} and assignment_key is not null
+      and status in ('new', 'in_progress', 'review') order by id`);
+  return rows.map((row) => ({
+    id: toNum(row.id),
+    key: String(row.assignment_key),
+    title: String(row.title),
+    deadline: toYmd(row.deadline),
+    time: row.deadline_time ? String(row.deadline_time).slice(0, 5) : null,
+  }));
+}
+
 export async function insertTask(values: TaskValues): Promise<number> {
   const now = nowIso();
   const row = await q1<{ id: number }>(sql`
-    insert into tasks (title, description, assignee_id, author_id, counterparty_id, deadline, deadline_time, accepted_at,
+    insert into tasks (title, description, assignee_id, author_id, counterparty_id, deadline, deadline_time, accepted_at, assignment_key, assigned_at,
                        hours, status, priority, completed_at, closed_at, created_at, updated_at)
     values (${values.title}, ${values.description}, ${values.assigneeId}, ${values.authorId}, ${values.counterpartyId},
-            ${values.deadline}, ${values.deadlineTime}, ${values.acceptedAt}, ${values.hours}, ${values.status},
+            ${values.deadline}, ${values.deadlineTime}, ${values.acceptedAt}, ${randomUUID()}, ${now}, ${values.hours}, ${values.status},
             ${values.priority}, ${values.completedAt}, ${values.closedAt}, ${now}, ${now})
     returning id`);
   return toNum(row?.id);
@@ -311,6 +325,8 @@ export async function insertTask(values: TaskValues): Promise<number> {
 
 export async function updateTask(id: number, values: TaskValues): Promise<void> {
   await q(sql`update tasks set
+      assignment_key = case when assignee_id <> ${values.assigneeId} then ${randomUUID()} else assignment_key end,
+      assigned_at = case when assignee_id <> ${values.assigneeId} then ${nowIso()} else assigned_at end,
       title = ${values.title}, description = ${values.description}, assignee_id = ${values.assigneeId},
       counterparty_id = ${values.counterpartyId}, deadline = ${values.deadline}, deadline_time = ${values.deadlineTime},
       accepted_at = ${values.acceptedAt}, hours = ${values.hours},
@@ -321,7 +337,10 @@ export async function updateTask(id: number, values: TaskValues): Promise<void> 
 
 export async function updateTaskAsAssignee(
   id: number,
+  assigneeId: number,
   values: {
+    deadline: string;
+    deadlineTime?: string | null;
     status: TaskStatus;
     hours: number;
     description: string | null;
@@ -329,11 +348,14 @@ export async function updateTaskAsAssignee(
     closedAt: string | null;
     acceptedAt?: string | null;
   },
-): Promise<void> {
-  await q(sql`update tasks set status = ${values.status}, hours = ${values.hours}, description = ${values.description},
+): Promise<boolean> {
+  const rows = await q(sql`update tasks set status = ${values.status}, hours = ${values.hours}, description = ${values.description},
+      deadline = ${values.deadline},
+      ${values.deadlineTime === undefined ? sql.empty() : sql`deadline_time = ${values.deadlineTime},`}
       completed_at = ${values.completedAt}, closed_at = ${values.closedAt},
       accepted_at = ${values.acceptedAt ?? null}, updated_at = ${nowIso()}
-    where id = ${id}`);
+    where id = ${id} and assignee_id = ${assigneeId} returning id`);
+  return rows.length > 0;
 }
 
 export async function acceptTask(id: number): Promise<string> {
@@ -345,8 +367,14 @@ export async function acceptTask(id: number): Promise<string> {
   return now;
 }
 
-export async function setTaskDeadlineAndTime(id: number, deadline: string, deadlineTime: string | null): Promise<void> {
-  await q(sql`update tasks set deadline = ${deadline}, deadline_time = ${deadlineTime}, updated_at = ${nowIso()} where id = ${id}`);
+export async function setTaskDeadlineAndTime(
+  id: number, deadline: string, deadlineTime: string | null | undefined, assigneeId?: number,
+): Promise<boolean> {
+  const rows = await q(sql`update tasks set deadline = ${deadline},
+    ${deadlineTime === undefined ? sql.empty() : sql`deadline_time = ${deadlineTime},`}
+    updated_at = ${nowIso()} where id = ${id}
+    ${assigneeId === undefined ? sql.empty() : sql`and assignee_id = ${assigneeId}`} returning id`);
+  return rows.length > 0;
 }
 
 export async function setTaskStatusRow(

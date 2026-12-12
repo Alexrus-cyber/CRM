@@ -73,6 +73,35 @@ class FakeServersMixin:
 
 
 class TestLauncherHarness(unittest.TestCase, FakeServersMixin):
+    def test_local_credentials_are_confined_to_the_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = harness_server.HarnessServer(settings_path=Path(tmp) / "settings.json")
+            server.start()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as response:
+                    urllib.request.urlopen(server.base_url() + "/", timeout=5)
+                self.assertEqual(response.exception.code, 403)
+                with urllib.request.urlopen(server.entry_url(), timeout=5) as page:
+                    self.assertEqual(page.headers["Referrer-Policy"], "no-referrer")
+                    self.assertIn(server.token, page.read().decode())
+
+                server.settings.crm_session_token = "test-session"
+                server.settings.crm_profile = {"operator": {"token": "test-operator"}}
+                server.settings.set_value("operator", "crm_token", "test-operator")
+                with patch.object(server, "_proxy_crm_sse") as proxy:
+                    server.handle_api(type("Get", (), {"command": "GET"})(), "/api/events",
+                                      f"ht={server.token}&after=1")
+                    self.assertEqual(proxy.call_args.args[1], "/api/events?after=1")
+                server.settings.remember_key = True
+                with patch("launcher.settings.sys.platform", "win"), patch("launcher.settings._dpapi_protect", return_value=None):
+                    saved = json.dumps(server.settings.to_dict())
+                    self.assertNotIn("test-operator", saved)
+                    self.assertNotIn("test-session", saved)
+                server.settings.clear_crm_auth()
+                self.assertNotIn("crm_token", server.settings.agent_values["operator"])
+            finally:
+                server.shutdown()
+
     def test_file_extract_pptx_odt_image_and_truncation(self) -> None:
         pptx_buf = io.BytesIO()
         with zipfile.ZipFile(pptx_buf, "w") as zf:
